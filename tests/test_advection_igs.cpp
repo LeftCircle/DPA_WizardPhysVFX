@@ -119,3 +119,41 @@ TEST_CASE("Density is excluded from a negative-inside collider") {
     REQUIRE(clipped->eval(Vector(2, 0, 0)) > 0);
     REQUIRE_THROWS(exclude_collision_from_density({}, collision));
 }
+
+TEST_CASE("Free slip preserves tangent velocity at a planar collision") {
+    constexpr int n = 16;
+    constexpr double h = 0.25;
+    const Vector origin(-2, -2, -2);
+    auto flow = funcfield<Vector>([](const Vector&) { return Vector(1, -1, 0.5); });
+    auto floor = funcfield<float>([](const Vector& p) { return static_cast<float>(p.y() + 1.0); });
+    auto slip = sample_project_and_wrap(flow, origin, n, n, n, h, floor, 5,
+                                        CollisionBoundaryMode::FreeSlip);
+    auto no_slip = sample_project_and_wrap(flow, origin, n, n, n, h, floor, 5,
+                                           CollisionBoundaryMode::NoSlip);
+    // On the wall and inside the solid, normal flow is removed, but tangent survives.
+    for (double y : {-1.5, -1.0, -0.875}) {
+        const Vector v = slip->eval(Vector(0, y, 0));
+        REQUIRE(v.x() == Approx(1).margin(1e-10));
+        REQUIRE(v.y() == Approx(0).margin(1e-10));
+        REQUIRE(v.z() == Approx(0.5).margin(1e-10));
+    }
+    REQUIRE(no_slip->eval(Vector(0, -1.5, 0)).magnitude() == Approx(0).margin(1e-10));
+}
+
+TEST_CASE("Free slip uses collision normals for a curved obstacle") {
+    constexpr int n = 16;
+    constexpr double h = 0.25;
+    const Vector origin(-2, -2, -2);
+    auto flow = funcfield<Vector>([](const Vector&) { return Vector(1, 2, 0); });
+    auto sphere = funcfield<float>([](const Vector& p) {
+        return static_cast<float>(p.magnitude() - 0.5);
+    });
+    // One iteration isolates the local boundary projection.
+    auto slip = sample_project_and_wrap(flow, origin, n, n, n, h, sphere, 1,
+                                        CollisionBoundaryMode::FreeSlip);
+    const Vector surface = slip->eval(Vector(0.5, 0, 0));
+    REQUIRE(surface.x() == Approx(0).margin(1e-8));
+    REQUIRE(surface.y() == Approx(2).margin(1e-8));
+    // At the center the normal is undefined; the safe fallback is zero.
+    REQUIRE(slip->eval(Vector(0,0,0)).magnitude() == Approx(0).margin(1e-10));
+}

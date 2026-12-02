@@ -94,13 +94,18 @@ void project_incompressible(
 );
 
 
+// NoSlip preserves the existing solid-zero constraint. FreeSlip removes the
+// normal component inside the solid and in a one-voxel fluid-side band.
+// Both are grid approximations, rather than exact interface conditions.
+enum class CollisionBoundaryMode { NoSlip, FreeSlip };
+
 // Sample field at origin + (i,j,k)*voxel_size, project in a periodic box,
 // and return a periodically trilinear-interpolated velocity field. The box
 // lengths are nx/ny/nz times voxel_size; the endpoint is not duplicated.
-// If collision is supplied, alternate FFT projection with zero velocity where
-// collision < 0. The last operation enforces the solid mask exactly at samples.
+// The final operation applies the collision constraint at the grid samples.
 vspv sample_project_and_wrap(const vspv& field, const Vector& origin,
                              int nx, int ny, int nz, double voxel_size,
-                             const vspf& collision = {}, int boundary_iterations = 10);
+                             const vspf& collision = {}, int boundary_iterations = 10,
+                             CollisionBoundaryMode boundary_mode = CollisionBoundaryMode::NoSlip);
 
 } // end namespace lux

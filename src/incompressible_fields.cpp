@@ -113,7 +113,8 @@ void project_incompressible(
 
 vspv sample_project_and_wrap(const vspv& field, const Vector& origin,
                              int nx, int ny, int nz, double voxel_size,
-                             const vspf& collision, int boundary_iterations) {
+                             const vspf& collision, int boundary_iterations,
+                             CollisionBoundaryMode boundary_mode) {
     if (!field || nx <= 0 || ny <= 0 || nz <= 0 ||
         !std::isfinite(voxel_size) || voxel_size <= 0 ||
         !std::isfinite(origin.x()) || !std::isfinite(origin.y()) || !std::isfinite(origin.z())) {
@@ -133,9 +134,16 @@ vspv sample_project_and_wrap(const vspv& field, const Vector& origin,
         return (static_cast<std::size_t>(i) * sy + static_cast<std::size_t>(j)) * sz + static_cast<std::size_t>(k);
     };
     auto samples = std::make_shared<std::vector<Vec3>>(sx * sy * sz);
-    // Cache the mask for this projection; it need not be sampled every iteration.
-    std::vector<unsigned char> solid;
-    if (collision) solid.resize(samples->size(), 0);
+    // Cache collision samples and normals; the field is static during a projection.
+    std::vector<unsigned char> solid, normal_constraint;
+    std::vector<Vec3> normals;
+    if (collision) {
+        solid.resize(samples->size(), 0);
+        if (boundary_mode == CollisionBoundaryMode::FreeSlip) {
+            normal_constraint.resize(samples->size(), 0);
+            normals.resize(samples->size());
+        }
+    }
     for (int i = 0; i < nx; ++i) for (int j = 0; j < ny; ++j) for (int k = 0; k < nz; ++k) {
         const Vector p = origin + Vector(i * voxel_size, j * voxel_size, k * voxel_size);
         const Vector v = field->eval(p);
@@ -145,6 +153,27 @@ vspv sample_project_and_wrap(const vspv& field, const Vector& origin,
             const float phi = collision->eval(p);
             if (!std::isfinite(phi)) throw std::invalid_argument("Collision field must be finite");
             solid[cell] = phi < 0.0f;
+            if (boundary_mode == CollisionBoundaryMode::FreeSlip) {
+                // A centered numerical gradient supports fields without an analytic grad.
+                const double e = 0.5 * voxel_size;
+                const double px = collision->eval(p + Vector(e,0,0));
+                const double mx = collision->eval(p - Vector(e,0,0));
+                const double py = collision->eval(p + Vector(0,e,0));
+                const double my = collision->eval(p - Vector(0,e,0));
+                const double pz = collision->eval(p + Vector(0,0,e));
+                const double mz = collision->eval(p - Vector(0,0,e));
+                if (!std::isfinite(px) || !std::isfinite(mx) || !std::isfinite(py) ||
+                    !std::isfinite(my) || !std::isfinite(pz) || !std::isfinite(mz))
+                    throw std::invalid_argument("Collision field must be finite near the grid");
+                const Vec3 g{(px-mx)/(2*e), (py-my)/(2*e), (pz-mz)/(2*e)};
+                const double mag = std::sqrt(g.x*g.x + g.y*g.y + g.z*g.z);
+                if (std::isfinite(mag) && mag > 1e-12 &&
+                    (solid[cell] || phi <= voxel_size * mag)) {
+                    normals[cell] = {g.x/mag, g.y/mag, g.z/mag};
+                    normal_constraint[cell] = 1;
+                }
+                // A flat/undefined normal deep inside a solid falls back to zero.
+            }
         }
     }
     const int iterations = collision ? boundary_iterations : 1;
@@ -153,7 +182,16 @@ vspv sample_project_and_wrap(const vspv& field, const Vector& origin,
                                nx * voxel_size, ny * voxel_size, nz * voxel_size);
         if (collision) {
             for (std::size_t cell = 0; cell < solid.size(); ++cell) {
-                if (solid[cell]) (*samples)[cell] = {0.0, 0.0, 0.0};
+                if (boundary_mode == CollisionBoundaryMode::NoSlip) {
+                    if (solid[cell]) (*samples)[cell] = {0.0, 0.0, 0.0};
+                } else if (normal_constraint[cell]) {
+                    auto& v = (*samples)[cell];
+                    const auto& n = normals[cell];
+                    const double vn = v.x*n.x + v.y*n.y + v.z*n.z;
+                    v.x -= vn*n.x; v.y -= vn*n.y; v.z -= vn*n.z;
+                } else if (solid[cell]) {
+                    (*samples)[cell] = {0.0, 0.0, 0.0};
+                }
             }
         }
     }

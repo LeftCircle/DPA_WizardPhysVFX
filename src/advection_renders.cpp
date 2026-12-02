@@ -31,8 +31,10 @@ void render_gradient_stretch_cm_with_fft_incompressibility(
     cam.setEyeViewUp(eye, view, Vector(0, 1, 0));
     const auto hw = rs.model_halfsize;
 
-    // let's start with a basic sphere
-    auto dens = isf_sphere({}, 1.0);
+    // The collision field is negative below y = -1, directly under the sphere.
+    const vspf collision = isf_plane(Vector(0, -1, 0), Vector(0, 1, 0));
+    constexpr int boundary_iterations = 10;
+    auto dens = exclude_collision_from_density(isf_sphere({}, 1.0), collision);
     auto color = make_constant<Color>(Color(1, 1, 1, 0));
 
     // Now create a velocity field from perlin noise
@@ -43,11 +45,11 @@ void render_gradient_stretch_cm_with_fft_incompressibility(
     const double velocity_voxel_size = 2.0 * hw / velocity_resolution;
     const Vector velocity_origin(-hw, -hw, -hw);
     vspv noise_field = funcfield<Vector>([fsvals](const Vector& p) {
-        return fspn<Vector, Vector>(fsvals, p);
+        return fspn<Vector, Vector>(fsvals, p) + Vector(0, -75, 0);
     });
     vspv incompressible_vel = sample_project_and_wrap(
         noise_field, velocity_origin, velocity_resolution, velocity_resolution,
-        velocity_resolution, velocity_voxel_size);
+        velocity_resolution, velocity_voxel_size, collision, boundary_iterations);
 
     // Now we are going to render our frames.
     // We want to advect the sphere each step
@@ -75,11 +77,11 @@ void render_gradient_stretch_cm_with_fft_incompressibility(
         auto cm = gradient_stretch(incompressible_vel, dt, n_steps);
         auto cm_grid = stamp_map_to_grid(cm, rs.get_density_bounds(), rs.get_density_vs());
         auto gridded_cm = make_grid_field_map(cm_grid);
-        dens = advect_cm(dens, gridded_cm);
+        dens = exclude_collision_from_density(advect_cm(dens, gridded_cm), collision);
         incompressible_vel = make_warp_field<Vector>(incompressible_vel, gridded_cm);
         incompressible_vel = sample_project_and_wrap(
             incompressible_vel, velocity_origin, velocity_resolution, velocity_resolution,
-            velocity_resolution, velocity_voxel_size);
+            velocity_resolution, velocity_voxel_size, collision, boundary_iterations);
 
     }
 

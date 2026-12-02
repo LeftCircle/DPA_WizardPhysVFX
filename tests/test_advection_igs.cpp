@@ -65,3 +65,57 @@ TEST_CASE("FFT projection wrapper retains transverse noise and wraps") {
     REQUIRE(seam.y() == Approx(-0.5 * std::sin(h)).margin(1e-10));
     REQUIRE_THROWS(sample_project_and_wrap(input, origin, 0, n, n, h));
 }
+
+TEST_CASE("Collision projection masks an arbitrary negative-inside field") {
+    constexpr int n = 16;
+    constexpr double h = 0.25;
+    const Vector origin(-2, -2, -2);
+    auto input = funcfield<Vector>([](const Vector&) { return Vector(1.0, -1.0, 0.5); });
+    auto solid = funcfield<float>([](const Vector& p) {
+        return static_cast<float>(p.magnitude() - 0.6);
+    });
+    auto result = sample_project_and_wrap(input, origin, n, n, n, h, solid, 10);
+    const Vector center = result->eval(Vector(0, 0, 0));
+    REQUIRE(center.x() == Approx(0).margin(1e-12));
+    REQUIRE(center.y() == Approx(0).margin(1e-12));
+    REQUIRE(center.z() == Approx(0).margin(1e-12));
+    // The obstacle should not simply zero the whole grid.
+    REQUIRE(result->eval(Vector(1.5, 0, 0)).magnitude() > 0.01);
+    REQUIRE_THROWS(sample_project_and_wrap(input, origin, n, n, n, h, solid, 0));
+}
+
+TEST_CASE("Repeated floor projection reduces sampled divergence") {
+    constexpr int n = 16;
+    constexpr double h = 0.25;
+    constexpr double pi = 3.14159265358979323846;
+    const Vector origin(-2, -2, -2);
+    auto input = funcfield<Vector>([](const Vector& p) {
+        return Vector(0.5, -0.6 + 0.25 * std::sin(2 * pi * p.x() / (n * h)), 0);
+    });
+    auto floor = funcfield<float>([](const Vector& p) { return static_cast<float>(p.y() + 1.0); });
+    auto once = sample_project_and_wrap(input, origin, n, n, n, h, floor, 1);
+    auto repeated = sample_project_and_wrap(input, origin, n, n, n, h, floor, 20);
+    auto divergence_rms = [&](const vspv& v) {
+        double sum = 0;
+        for (int i = 0; i < n; ++i) for (int j = 0; j < n; ++j) for (int k = 0; k < n; ++k) {
+            const Vector p = origin + Vector(i*h, j*h, k*h);
+            const double d = ((v->eval(p + Vector(h,0,0)).x() - v->eval(p - Vector(h,0,0)).x()) +
+                              (v->eval(p + Vector(0,h,0)).y() - v->eval(p - Vector(0,h,0)).y()) +
+                              (v->eval(p + Vector(0,0,h)).z() - v->eval(p - Vector(0,0,h)).z())) / (2*h);
+            sum += d*d;
+        }
+        return std::sqrt(sum / (n*n*n));
+    };
+    REQUIRE(divergence_rms(repeated) < divergence_rms(once));
+    REQUIRE(repeated->eval(Vector(0, -1.5, 0)).magnitude() == Approx(0).margin(1e-12));
+}
+
+TEST_CASE("Density is excluded from a negative-inside collider") {
+    auto density = funcfield<float>([](const Vector& p) { return static_cast<float>(p.magnitude() - 1.5); });
+    auto collision = funcfield<float>([](const Vector& p) { return static_cast<float>(p.magnitude() - 0.5); });
+    auto clipped = exclude_collision_from_density(density, collision);
+    REQUIRE(clipped->eval(Vector(0, 0, 0)) > 0);
+    REQUIRE(clipped->eval(Vector(1, 0, 0)) < 0);
+    REQUIRE(clipped->eval(Vector(2, 0, 0)) > 0);
+    REQUIRE_THROWS(exclude_collision_from_density({}, collision));
+}

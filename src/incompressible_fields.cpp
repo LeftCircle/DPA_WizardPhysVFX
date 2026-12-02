@@ -112,11 +112,15 @@ void project_incompressible(
 
 
 vspv sample_project_and_wrap(const vspv& field, const Vector& origin,
-                             int nx, int ny, int nz, double voxel_size) {
+                             int nx, int ny, int nz, double voxel_size,
+                             const vspf& collision, int boundary_iterations) {
     if (!field || nx <= 0 || ny <= 0 || nz <= 0 ||
         !std::isfinite(voxel_size) || voxel_size <= 0 ||
         !std::isfinite(origin.x()) || !std::isfinite(origin.y()) || !std::isfinite(origin.z())) {
         throw std::invalid_argument("Invalid field, origin, dimensions or voxel size");
+    }
+    if (collision && boundary_iterations <= 0) {
+        throw std::invalid_argument("Collision projection iterations must be positive");
     }
     const std::size_t sx = static_cast<std::size_t>(nx);
     const std::size_t sy = static_cast<std::size_t>(ny);
@@ -129,13 +133,30 @@ vspv sample_project_and_wrap(const vspv& field, const Vector& origin,
         return (static_cast<std::size_t>(i) * sy + static_cast<std::size_t>(j)) * sz + static_cast<std::size_t>(k);
     };
     auto samples = std::make_shared<std::vector<Vec3>>(sx * sy * sz);
+    // Cache the mask for this projection; it need not be sampled every iteration.
+    std::vector<unsigned char> solid;
+    if (collision) solid.resize(samples->size(), 0);
     for (int i = 0; i < nx; ++i) for (int j = 0; j < ny; ++j) for (int k = 0; k < nz; ++k) {
         const Vector p = origin + Vector(i * voxel_size, j * voxel_size, k * voxel_size);
         const Vector v = field->eval(p);
-        (*samples)[index(i,j,k)] = {v.x(), v.y(), v.z()};
+        const auto cell = index(i, j, k);
+        (*samples)[cell] = {v.x(), v.y(), v.z()};
+        if (collision) {
+            const float phi = collision->eval(p);
+            if (!std::isfinite(phi)) throw std::invalid_argument("Collision field must be finite");
+            solid[cell] = phi < 0.0f;
+        }
     }
-    project_incompressible(*samples, nx, ny, nz,
-                           nx * voxel_size, ny * voxel_size, nz * voxel_size);
+    const int iterations = collision ? boundary_iterations : 1;
+    for (int iteration = 0; iteration < iterations; ++iteration) {
+        project_incompressible(*samples, nx, ny, nz,
+                               nx * voxel_size, ny * voxel_size, nz * voxel_size);
+        if (collision) {
+            for (std::size_t cell = 0; cell < solid.size(); ++cell) {
+                if (solid[cell]) (*samples)[cell] = {0.0, 0.0, 0.0};
+            }
+        }
+    }
 
     auto eval = [samples, origin, nx, ny, nz, voxel_size, index](const Vector& p) {
         // Wrap before interpolation, including the upper neighbor at each seam.

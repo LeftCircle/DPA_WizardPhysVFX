@@ -97,7 +97,10 @@ void project_incompressible(
 // Sample field at origin + (i,j,k)*voxel_size, project in a periodic box,
 // and return a periodically trilinear-interpolated velocity field. The box
 // lengths are nx/ny/nz times voxel_size; the endpoint is not duplicated.
+// If collision is supplied, alternate FFT projection with zero velocity where
+// collision < 0. The last operation enforces the solid mask exactly at samples.
 vspv sample_project_and_wrap(const vspv& field, const Vector& origin,
-                             int nx, int ny, int nz, double voxel_size);
+                             int nx, int ny, int nz, double voxel_size,
+                             const vspf& collision = {}, int boundary_iterations = 10);
 
 } // end namespace lux

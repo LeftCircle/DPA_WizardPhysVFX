@@ -1,5 +1,6 @@
 #include "advection.h"
 
+#include <algorithm>
 #include <cmath>
 #include <stdexcept>
 
@@ -40,6 +41,13 @@ IGSResult integrate_igs(const vspv& velocity, const Vector& p, double dt, int st
 
 vspf advect_cm(const vspf& dens, const vspv& cm) {
     return make_warp_field(dens, cm);
+}
+
+vspf exclude_collision_from_density(const vspf& dens, const vspf& collision) {
+    if (!dens || !collision) throw std::invalid_argument("Density and collision fields are required");
+    return funcfield<float>([dens, collision](const Vector& p) {
+        return std::max(dens->eval(p), -collision->eval(p));
+    });
 }
 
 vspv gradient_stretch(const vspv& velocity_field, float timestep, int n_steps) {

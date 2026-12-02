@@ -2,6 +2,8 @@
 #include <catch2/catch_approx.hpp>
 #include "field_interface.h"
 #include "openvdb_helpers.h"
+#include "noise_fields.h"
+#include "db_perlin.h"
 
 using namespace lux;
 
@@ -33,6 +35,17 @@ TEST_CASE("Test stamping a warp field"){
     REQUIRE(out_eval.x() == 100.0f);
     REQUIRE(out_eval.y() == 0.0f);
     REQUIRE(out_eval.z() == 0.0f);
+}
+
+
+TEST_CASE("test perlin noise can create 3D noise"){
+    printf("3D noise test \n");
+    //auto noise = db::perlin<float>(noise_pos[0], noise_pos[1], noise_pos[2]);
+    const FSVals fsvals(0.5, 3, {}, 3, 2);
+    const Vector noise_pos(0.1, 0.1, 0.1);
+    auto noise = fspn<Vector, Vector>(fsvals, noise_pos);
+    // Just assuming that the noise doesn't happen to be zero here. Probably
+    REQUIRE(noise.magnitude_squared() > 0.0);
 }
 
 

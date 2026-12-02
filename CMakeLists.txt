@@ -15,10 +15,15 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 # ------------------------------------------------------------
 # CUDA
 # ------------------------------------------------------------
-# Choose the architecture appropriate for your GPU.
 set(CMAKE_CUDA_ARCHITECTURES native)
 
 find_package(CUDAToolkit REQUIRED)
+
+# ------------------------------------------------------------
+# FFTW
+# ------------------------------------------------------------
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(FFTW3 REQUIRED IMPORTED_TARGET fftw3)
 
 # ------------------------------------------------------------
 # Options
@@ -149,6 +154,7 @@ target_link_libraries(pbvfx
         OpenVDB::openvdb
         Boost::headers
         CUDA::cudart
+        PkgConfig::FFTW3
 )
 
 target_compile_definitions(pbvfx

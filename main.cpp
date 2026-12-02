@@ -31,7 +31,7 @@ int main(int argc, char** argv){
 	// render_wedges(file_name, "/wedges_v02");
 	//profile_cuda();
 	//render_wisp_wedges(file_name, "/wis_wedges_v03");
-	render_gradient_stretch_cm_with_fft_incompressibility(file_name, "/free_slip3");
+	render_gradient_stretch_cm_with_fft_incompressibility(file_name, "/free_slip4");
 
 	// Test out fspn
 	// int w = 1920;

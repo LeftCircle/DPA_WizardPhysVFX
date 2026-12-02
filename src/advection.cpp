@@ -1,56 +1,61 @@
 #include "advection.h"
 
+#include <cmath>
+#include <stdexcept>
 
+namespace lux {
+namespace {
 
-namespace lux{
-
-
-vspf advect_cm(const vspf& dens, const vspv& cm){
-    auto gx = make_warp_field(dens, cm);
-    return gx;
+// The slides use row vectors and the Pauli matrices defined by LinearAlgebra.
+Matrix rotor_matrix(const Vector& alpha) {
+    const double angle = alpha.magnitude();
+    if (angle < 1e-12) return unitMatrix();
+    return rotation(alpha / angle, angle);
 }
 
-vspv gradient_stretch(const vspv& velocity_field, float timestep, int n_steps){
-    //float dt = dt / pow(2, n_steps);
-    const double dt = timestep/(n_steps+1);
-    auto eval = [velocity_field, dt, n_steps](const Vector& p){
-        Vector u = velocity_field->eval(p);
-        Matrix gu = velocity_field->grad(p);
-        Vector X = p;
-        Matrix integral;
-        Matrix expintegral = dt * sinch(dt * gu);
-        for (int i = 0; i < n_steps; i++){
-            integral += expintegral;
-            X = p - u * integral;
-            gu = velocity_field->grad(X);
-            Matrix GX = exp(-dt*gu);
-            expintegral = expintegral * GX;
-        }
-        return X;
-    };
-
-    auto grad = [velocity_field, dt, n_steps](const Vector& P){
-        Vector u = velocity_field->eval(P);
-        Vector X = P;
-        Matrix gu = velocity_field->grad(P);
-        Matrix GX = exp(-dt*gu );
-        Matrix integral;
-        Matrix expintegral = dt*sinch(dt*gu);
-        Matrix gradvalue = GX;
-        for( int i=0;i<n_steps;i++ ){
-            integral += expintegral;
-            X = P - u*integral;
-            GX = exp( -dt*velocity_field->grad(X) );
-            expintegral = expintegral * GX;
-            gradvalue = gradvalue * GX;
-        }
-        return gradvalue;
-    };
-    return funcfield<Vector>(eval, grad);
+Vector vorticity(const vspv& velocity, const Vector& p) {
+    const Matrix g = velocity->grad(p); // g(i,j) = d velocity_i / d x_j
+    return Vector(g(2,1) - g(1,2), g(0,2) - g(2,0), g(1,0) - g(0,1));
 }
 
+struct IGSResult {
+    Vector position;
+    Matrix rotor;
+};
 
+IGSResult integrate_igs(const vspv& velocity, const Vector& p, double dt, int steps) {
+    Vector x = p;
+    Vector alpha(0, 0, 0);
+    const Vector u = velocity->eval(p);
+    for (int i = 0; i < steps; ++i) {
+        // Both updates use the previous position and rotor (slides 7, eqs. 7-8).
+        const Vector omega = vorticity(velocity, x);
+        x = x - dt * (u * rotor_matrix(alpha));
+        alpha = alpha - (0.5 * dt) * omega;
+    }
+    return {x, rotor_matrix(alpha)};
+}
 
+} // namespace
 
+vspf advect_cm(const vspf& dens, const vspv& cm) {
+    return make_warp_field(dens, cm);
+}
 
-} // end namespace lux
+vspv gradient_stretch(const vspv& velocity_field, float timestep, int n_steps) {
+    if (!velocity_field || !std::isfinite(timestep) || n_steps <= 0) {
+        throw std::invalid_argument("IGS needs a velocity field, finite timestep and positive step count");
+    }
+    const double dt = static_cast<double>(timestep) / n_steps;
+    auto eval = [velocity_field, dt, n_steps](const Vector& p) {
+        return integrate_igs(velocity_field, p, dt, n_steps).position;
+    };
+    auto grad = [velocity_field, dt, n_steps](const Vector& p) {
+        // Per the slides this is the rotation-only approximation, not generally
+        // the exact derivative of eval: incompressible flow can also strain.
+        return integrate_igs(velocity_field, p, dt, n_steps).rotor;
+    };
+    return funcfield<Vector>(std::move(eval), std::move(grad));
+}
+
+} // namespace lux

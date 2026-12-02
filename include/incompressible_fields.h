@@ -5,6 +5,8 @@ NOTE - FFTW implementation is wizard generated
 */
 #include <fftw3.h>
 
+#include "volume.h"
+
 #include <cmath>
 #include <cstddef>
 #include <limits>
@@ -92,6 +94,10 @@ void project_incompressible(
 );
 
 
-
+// Sample field at origin + (i,j,k)*voxel_size, project in a periodic box,
+// and return a periodically trilinear-interpolated velocity field. The box
+// lengths are nx/ny/nz times voxel_size; the endpoint is not duplicated.
+vspv sample_project_and_wrap(const vspv& field, const Vector& origin,
+                             int nx, int ny, int nz, double voxel_size);
 
 } // end namespace lux

@@ -19,9 +19,9 @@ void render_gradient_stretch_cm_with_fft_incompressibility(
     rs.far_dist = 10;//rs.near_dist + rs.model_halfsize * 2.75;
     rs.set_shadow_vs(2.0 * rs.model_halfsize / (float)shadow_voxels_per_side);
     rs.set_density_vs(2.0 * rs.model_halfsize / (float)density_voxels_per_side);
-    rs.min_step = 0.0001;
+    rs.min_step = 0.025;
     rs.max_step = 8.0 * rs.min_step;
-    rs.shadow_step = 0.0002;
+    rs.shadow_step = 0.02;
     rs.shadow_kappa = 5;
     //rs.kappa = 5;
     const float dens_mult = 10.0;
@@ -37,26 +37,26 @@ void render_gradient_stretch_cm_with_fft_incompressibility(
 
     // Now create a velocity field from perlin noise
     const FSVals fsvals(0.5, 3, {}, 3, 2);
-    const Vector noise_pos(0.1, 0.1, 0.1);
-    // we have to stamp velocity noise to a grid
-    auto noise_grid = create_grid<Vector>(rs.get_density_vs());
-    auto stamp_func = [&fsvals](const Vector& p){
+    // A periodic FFT box containing [-model_halfsize, model_halfsize).
+    // Keep this much coarser than the render density resolution initially.
+    constexpr int velocity_resolution = 64;
+    const double velocity_voxel_size = 2.0 * hw / velocity_resolution;
+    const Vector velocity_origin(-hw, -hw, -hw);
+    vspv noise_field = funcfield<Vector>([fsvals](const Vector& p) {
         return fspn<Vector, Vector>(fsvals, p);
-    };
-    stamp_grid<Vector>(noise_grid, stamp_func, [](const Vector& v){return true;}, rs.get_density_bounds());
-
-    // now make it incompressible with fftw
-    auto incompressible_vel = nullptr; // not sure how to do this yet
+    });
+    vspv incompressible_vel = sample_project_and_wrap(
+        noise_field, velocity_origin, velocity_resolution, velocity_resolution,
+        velocity_resolution, velocity_voxel_size);
 
     // Now we are going to render our frames.
     // We want to advect the sphere each step
-    int n_frames = 10;
+    int n_frames = 48;
     const float dt = 0.1;
-    const float n_steps = 3;
+    const int n_steps = 3;
     for (int frame = 0; frame < n_frames; frame++){
         // start by creating the CM
        
-        
         // Now create shadow maps and render
         PointLight key(Color(1.0, 0.001, 0.001, 0), rotation(Vector(0, 1.5 * hw, 1.5 * hw), Vector(0, 1, 0), 0), rs.shadow_kappa);
         PointLight fill(Color(0.001, 1.0, 0.001, 0), rotation(Vector(0, -1.5 * hw, 0), Vector(0, 1, 0), 0), rs.shadow_kappa * 0.4);
@@ -68,12 +68,18 @@ void render_gradient_stretch_cm_with_fft_incompressibility(
         std::vector<GridPtr<float>> dsms = {key_grid, fill_grid, rim_grid};
     
         auto filename = path + name + "." + StringFuncs::get_zero_padded_number_string(frame, 4) + ".exr";
-        time_func("render", cpu_render_frame_unoptimized, rs, dens, color, dsms, lights, cam, filename);
-        // Now update the cm/velocity field
-        auto cm = gradient_stretch(incompressible_vel, dt, 3);
-        dens = advect_cm(dens, cm);
-        incompressible_vel = make_warp_field<Vector>(incompressible_vel, cm);
-        incompressible_vel = sample_project_and_wrap(incompressible_vel);
+        time_func("render", cpu_render_frame_unoptimized, rs, dens, color, dsms, lights, cam, filename, "");
+        
+        // Both density and velocity use the same previous velocity and map.
+        if (frame + 1 == n_frames) break;
+        auto cm = gradient_stretch(incompressible_vel, dt, n_steps);
+        auto cm_grid = stamp_map_to_grid(cm, rs.get_density_bounds(), rs.get_density_vs());
+        auto gridded_cm = make_grid_field_map(cm_grid);
+        dens = advect_cm(dens, gridded_cm);
+        incompressible_vel = make_warp_field<Vector>(incompressible_vel, gridded_cm);
+        incompressible_vel = sample_project_and_wrap(
+            incompressible_vel, velocity_origin, velocity_resolution, velocity_resolution,
+            velocity_resolution, velocity_voxel_size);
 
     }
 

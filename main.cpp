@@ -5,6 +5,7 @@
 #include "level_set_render_cuda.h"
 #include "db_perlin.h"
 #include "fractal_sum_noise.h"
+#include "advection_renders.h"
 
 using namespace lux;
 
@@ -29,7 +30,8 @@ int main(int argc, char** argv){
 	//render_pyro_wedges(file_name, "/sphere_pyro");
 	// render_wedges(file_name, "/wedges_v02");
 	//profile_cuda();
-	render_wisp_wedges(file_name, "/wis_wedges_v03");
+	//render_wisp_wedges(file_name, "/wis_wedges_v03");
+	render_gradient_stretch_cm_with_fft_incompressibility(file_name, "/advection");
 
 	// Test out fspn
 	// int w = 1920;

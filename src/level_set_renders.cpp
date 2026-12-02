@@ -450,7 +450,7 @@ void cpu_render_frame_unoptimized(
     const std::vector<PointLight>& lights,
     const Camera& cam,
     const std::string& filename,
-    const std::string& label = ""
+    const std::string& label
 ){
     if (shadow_grids.size() != lights.size()) {
         throw std::invalid_argument(

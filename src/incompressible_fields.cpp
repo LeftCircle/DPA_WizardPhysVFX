@@ -1,4 +1,7 @@
 #include "incompressible_fields.h"
+#include "field_interface.h"
+
+// NOTE -> Wizard generated
 
 namespace lux{
 
@@ -107,5 +110,61 @@ void project_incompressible(
 
 
 
+
+vspv sample_project_and_wrap(const vspv& field, const Vector& origin,
+                             int nx, int ny, int nz, double voxel_size) {
+    if (!field || nx <= 0 || ny <= 0 || nz <= 0 ||
+        !std::isfinite(voxel_size) || voxel_size <= 0 ||
+        !std::isfinite(origin.x()) || !std::isfinite(origin.y()) || !std::isfinite(origin.z())) {
+        throw std::invalid_argument("Invalid field, origin, dimensions or voxel size");
+    }
+    const std::size_t sx = static_cast<std::size_t>(nx);
+    const std::size_t sy = static_cast<std::size_t>(ny);
+    const std::size_t sz = static_cast<std::size_t>(nz);
+    const auto max = std::numeric_limits<std::size_t>::max();
+    if (sx > max / sy || sx * sy > max / sz || sx * sy * sz > max / sizeof(Vec3)) {
+        throw std::overflow_error("Velocity grid size overflows size_t");
+    }
+    const auto index = [sy, sz](int i, int j, int k) -> std::size_t {
+        return (static_cast<std::size_t>(i) * sy + static_cast<std::size_t>(j)) * sz + static_cast<std::size_t>(k);
+    };
+    auto samples = std::make_shared<std::vector<Vec3>>(sx * sy * sz);
+    for (int i = 0; i < nx; ++i) for (int j = 0; j < ny; ++j) for (int k = 0; k < nz; ++k) {
+        const Vector p = origin + Vector(i * voxel_size, j * voxel_size, k * voxel_size);
+        const Vector v = field->eval(p);
+        (*samples)[index(i,j,k)] = {v.x(), v.y(), v.z()};
+    }
+    project_incompressible(*samples, nx, ny, nz,
+                           nx * voxel_size, ny * voxel_size, nz * voxel_size);
+
+    auto eval = [samples, origin, nx, ny, nz, voxel_size, index](const Vector& p) {
+        // Wrap before interpolation, including the upper neighbor at each seam.
+        auto coord = [](double x, int n, int& lo, int& hi, double& f) {
+            double r = std::fmod(x, static_cast<double>(n));
+            if (r < 0) r += n;
+            // Guard against a rounded r == n.
+            if (r >= n) r = 0;
+            lo = static_cast<int>(std::floor(r));
+            hi = (lo + 1) % n;
+            f = r - lo;
+        };
+        int x0, x1, y0, y1, z0, z1;
+        double fx, fy, fz;
+        coord((p.x() - origin.x()) / voxel_size, nx, x0, x1, fx);
+        coord((p.y() - origin.y()) / voxel_size, ny, y0, y1, fy);
+        coord((p.z() - origin.z()) / voxel_size, nz, z0, z1, fz);
+        Vector result(0, 0, 0);
+        for (int a = 0; a < 2; ++a) for (int b = 0; b < 2; ++b) for (int c = 0; c < 2; ++c) {
+            const auto& v = (*samples)[index(a ? x1 : x0, b ? y1 : y0, c ? z1 : z0)];
+            const double w = (a ? fx : 1-fx) * (b ? fy : 1-fy) * (c ? fz : 1-fz);
+            result += w * Vector(v.x, v.y, v.z);
+        }
+        return result;
+    };
+    auto result = funcfield<Vector>(std::move(eval));
+    // The grid's reconstructed field uses a centered numerical gradient.
+    result->setFDStep(voxel_size);
+    return result;
+}
 
 } // end namespace lux

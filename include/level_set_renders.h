@@ -80,5 +80,16 @@ void cpu_render_frame(
     const std::string& label = ""
 );
 
+void cpu_render_frame_unoptimized(
+    const RenderSettings& rs,
+    const vspf dens,
+    const VSPtr<Color> color,
+    const std::vector<GridPtr<float>>& shadow_grids,
+    const std::vector<PointLight>& lights,
+    const Camera& cam,
+    const std::string& filename,
+    const std::string& label = ""
+);
+
 
 } // end namespace lux

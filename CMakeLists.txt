@@ -265,5 +265,10 @@ if(PBVFX_BUILD_PYTHON)
                 "PYTHONPATH=$<TARGET_FILE_DIR:physics_vfx_python>"
                 "${Python_EXECUTABLE}" -c "import physics_vfx"
         )
+        add_test(NAME physics_vfx_advection_bindings
+            COMMAND "${CMAKE_COMMAND}" -E env
+                "PYTHONPATH=$<TARGET_FILE_DIR:physics_vfx_python>"
+                "${Python_EXECUTABLE}" "${CMAKE_SOURCE_DIR}/python/test_advection_bindings.py"
+        )
     endif()
 endif()

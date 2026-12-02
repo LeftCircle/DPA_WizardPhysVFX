@@ -17,6 +17,8 @@ ChatGPT mini
 #include <pybind11/stl.h>
 
 #include "field_interface.h"
+#include "advection.h"
+#include "incompressible_fields.h"
 #include "openvdb_helpers.h"
 #include "usd_sphere_render.h"
 #include "usd_scene_render.h"
@@ -33,6 +35,7 @@ using namespace lux;
 // usable grids without depending on a separate OpenVDB Python module.
 struct FloatGridHandle { openvdb::FloatGrid::Ptr grid; };
 struct ColorGridHandle { openvdb::Vec3SGrid::Ptr grid; };
+struct VectorGridHandle { openvdb::Vec3SGrid::Ptr grid; };
 
 template <typename T>
 void bind_field_operations(py::module_& module) {
@@ -174,6 +177,50 @@ PYBIND11_MODULE(physics_vfx, module)
     bind_field_operations<Vector>(module);
     bind_field_operations<Color>(module);
 
+    py::enum_<CollisionBoundaryMode>(module, "CollisionBoundaryMode")
+        .value("NoSlip", CollisionBoundaryMode::NoSlip)
+        .value("FreeSlip", CollisionBoundaryMode::FreeSlip);
+    module.def("make_advection_velocity", [](const FSVals& vals, const Vector& base, float amplitude) -> vspv {
+        if (!std::isfinite(amplitude) || amplitude < 0)
+            throw py::value_error("velocity noise amplitude must be finite and non-negative");
+        return funcfield<Vector>([vals, base, amplitude](const Vector& p) {
+            return base + amplitude * fspn<Vector, Vector>(vals, p);
+        });
+    }, py::arg("noise"), py::arg("base"), py::arg("amplitude"));
+    module.def("project_advection_velocity", &sample_project_and_wrap,
+        py::arg("field"), py::arg("origin"), py::arg("nx"), py::arg("ny"), py::arg("nz"),
+        py::arg("voxel_size"), py::arg("collision") = vspf{}, py::arg("boundary_iterations") = 10,
+        py::arg("boundary_mode") = CollisionBoundaryMode::NoSlip,
+        py::call_guard<py::gil_scoped_release>());
+    module.def("make_stamped_advection_map", [](const vspv& velocity, float dt, int steps,
+            const Vector& bounds_min, const Vector& bounds_max, float voxel_size) {
+        if (!velocity || !std::isfinite(voxel_size) || voxel_size <= 0)
+            throw std::invalid_argument("velocity and a positive finite CM voxel size are required");
+        openvdb::initialize();
+        const auto cm = gradient_stretch(velocity, dt, steps);
+        const Vector pad(2*voxel_size, 2*voxel_size, 2*voxel_size);
+        const auto bounds = world_space_to_bounds(bounds_min - pad, bounds_max + pad, voxel_size);
+        return make_grid_field_map(stamp_map_to_grid(cm, bounds, voxel_size));
+    }, py::arg("velocity"), py::arg("dt"), py::arg("steps"), py::arg("bounds_min"),
+       py::arg("bounds_max"), py::arg("voxel_size"), py::call_guard<py::gil_scoped_release>());
+    module.def("exclude_collision_from_density", &exclude_collision_from_density,
+        py::arg("density"), py::arg("collision"));
+    module.def("clip_advection_field", [](const vspf& field, const vspf& collision,
+            const Vector& lo, const Vector& hi, bool is_density) -> vspf {
+        if (!field) throw std::invalid_argument("advection field is required");
+        for (int i = 0; i < 3; ++i) {
+            if (!std::isfinite(lo[i]) || !std::isfinite(hi[i]) || lo[i] >= hi[i])
+                throw std::invalid_argument("invalid advection bounds");
+        }
+        return funcfield<float>([field, collision, lo, hi, is_density](const Vector& p) {
+            if (p.x() < lo.x() || p.x() > hi.x() || p.y() < lo.y() || p.y() > hi.y() ||
+                p.z() < lo.z() || p.z() > hi.z() || (collision && collision->eval(p) < 0))
+                return is_density ? 0.0f : 1.0f;
+            return field->eval(p);
+        });
+    }, py::arg("field"), py::arg("collision"), py::arg("bounds_min"), py::arg("bounds_max"),
+       py::arg("is_density"));
+
     module.def("affine_transform_field", [](const vspf& field, const Vector& origin,
         const Vector& x_axis, const Vector& y_axis, const Vector& z_axis) {
         if (!field) throw py::value_error("field cannot be null");
@@ -186,6 +233,18 @@ PYBIND11_MODULE(physics_vfx, module)
         };
         return funcfield<float>(std::move(eval), std::move(grad));
     }, py::arg("field"), py::arg("origin"), py::arg("x_axis"), py::arg("y_axis"), py::arg("z_axis"));
+
+    module.def("affine_transform_velocity_field", [](const vspv& field, const Vector& origin,
+        const Vector& x_axis, const Vector& y_axis, const Vector& z_axis,
+        const Vector& out_x, const Vector& out_y, const Vector& out_z,
+        const Vector& base, float amplitude) -> vspv {
+        if (!field || !std::isfinite(amplitude) || amplitude < 0)
+            throw std::invalid_argument("invalid velocity field or amplitude");
+        return funcfield<Vector>([field, origin, x_axis, y_axis, z_axis, out_x, out_y, out_z, base, amplitude](const Vector& p) {
+            const Vector v = field->eval(origin + p.x()*x_axis + p.y()*y_axis + p.z()*z_axis);
+            return base + amplitude * (v.x()*out_x + v.y()*out_y + v.z()*out_z);
+        });
+    });
 
     module.def("affine_transform_color_field", [](const vspc& field, const Vector& origin,
         const Vector& x_axis, const Vector& y_axis, const Vector& z_axis) {
@@ -251,8 +310,15 @@ PYBIND11_MODULE(physics_vfx, module)
         .def("active_world_bounds", [](const FloatGridHandle& g) -> py::object {
             if (g.grid->activeVoxelCount() == 0) return py::none();
             auto bbox = g.grid->evalActiveVoxelBoundingBox();
-            auto lo = g.grid->indexToWorld(bbox.min());
-            auto hi = g.grid->indexToWorld(bbox.max());
+            openvdb::Vec3d lo(std::numeric_limits<double>::max());
+            openvdb::Vec3d hi(-std::numeric_limits<double>::max());
+            for (int x = 0; x < 2; ++x) for (int y = 0; y < 2; ++y) for (int z = 0; z < 2; ++z) {
+                const openvdb::Coord c(x ? bbox.max().x() : bbox.min().x(),
+                                       y ? bbox.max().y() : bbox.min().y(),
+                                       z ? bbox.max().z() : bbox.min().z());
+                const auto p = g.grid->indexToWorld(c);
+                for (int a = 0; a < 3; ++a) { lo[a] = std::min(lo[a], p[a]); hi[a] = std::max(hi[a], p[a]); }
+            }
             return py::make_tuple(py::make_tuple(lo.x(), lo.y(), lo.z()),
                                   py::make_tuple(hi.x(), hi.y(), hi.z()));
         });
@@ -327,6 +393,8 @@ PYBIND11_MODULE(physics_vfx, module)
     module.def("normalize_wisp_colors", [](const FloatGridHandle& density, ColorGridHandle& color) {
         normalize_wisp_color_grid(density.grid, color.grid);
     }, py::arg("density_grid"), py::arg("color_accumulator"));
+    py::class_<VectorGridHandle>(module, "VectorGrid");
+    module.def("make_vector_grid_field", [](const VectorGridHandle& g) { return make_grid_field<Vector>(g.grid); });
     module.def("make_grid_field", [](const FloatGridHandle& g) { return make_grid_field<float>(g.grid); }, py::arg("grid"));
     module.def("make_grid_field", [](const ColorGridHandle& g) { return make_grid_field<Color>(g.grid); }, py::arg("grid"));
 
@@ -635,6 +703,30 @@ PYBIND11_MODULE(physics_vfx, module)
         if (!grid) throw std::runtime_error("Expected a float grid in cache: " + filename);
         return FloatGridHandle{grid};
     }, py::arg("filename"));
+    module.def("load_named_float_grid", [](const std::string& filename, const std::string& name) {
+        if (name.empty()) throw std::invalid_argument("OpenVDB field name is required");
+        openvdb::initialize();
+        openvdb::io::File file(filename);
+        file.open();
+        auto base = file.readGrid(name);
+        file.close();
+        auto grid = openvdb::gridPtrCast<openvdb::FloatGrid>(base);
+        if (!grid) throw std::runtime_error("Expected a float grid named " + name + " in " + filename);
+        return FloatGridHandle{grid};
+    }, py::arg("filename"), py::arg("name"), py::call_guard<py::gil_scoped_release>());
+    module.def("load_named_vector_grid", [](const std::string& filename, const std::string& name) {
+        if (name.empty()) throw std::invalid_argument("OpenVDB field name is required");
+        openvdb::initialize();
+        openvdb::io::File file(filename);
+        file.open();
+        auto base = file.readGrid(name);
+        file.close();
+        auto grid = openvdb::gridPtrCast<openvdb::Vec3SGrid>(base);
+        if (!grid) throw std::runtime_error("Expected a Vec3S grid named " + name + " in " + filename);
+        if (grid->getGridClass() == openvdb::GridClass::GRID_STAGGERED)
+            throw std::runtime_error("Staggered velocity grids are not supported: " + filename);
+        return VectorGridHandle{grid};
+    }, py::arg("filename"), py::arg("name"), py::call_guard<py::gil_scoped_release>());
     module.def("save_wisp_grids", [](const FloatGridHandle& density, const ColorGridHandle& color, const std::string& filename) {
         density.grid->setName("density");
         color.grid->setName("color");

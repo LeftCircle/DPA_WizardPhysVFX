@@ -33,7 +33,7 @@ void render_gradient_stretch_cm_with_fft_incompressibility(
 
     // The collision field is negative below y = -1, directly under the sphere.
     const vspf collision = isf_plane(Vector(0, -1, 0), Vector(0, 1, 0));
-    constexpr int boundary_iterations = 10;
+    constexpr int boundary_iterations = 20;
     // Switch to NoSlip to zero all velocity at solid grid samples.
     constexpr auto boundary_mode = CollisionBoundaryMode::FreeSlip;
     auto dens = exclude_collision_from_density(isf_sphere({}, 1.0), collision);
@@ -47,7 +47,7 @@ void render_gradient_stretch_cm_with_fft_incompressibility(
     const double velocity_voxel_size = 2.0 * hw / velocity_resolution;
     const Vector velocity_origin(-hw, -hw, -hw);
     vspv noise_field = funcfield<Vector>([fsvals](const Vector& p) {
-        return fspn<Vector, Vector>(fsvals, p) + Vector(0, -10, 0);
+        return 4.0 * fspn<Vector, Vector>(fsvals, p) + Vector(0, -5, 0);
     });
     vspv incompressible_vel = sample_project_and_wrap(
         noise_field, velocity_origin, velocity_resolution, velocity_resolution,
@@ -57,7 +57,7 @@ void render_gradient_stretch_cm_with_fft_incompressibility(
     // We want to advect the sphere each step
     int n_frames = 48;
     const float dt = 0.5;
-    const int n_steps = 3;
+    const int n_steps = 7;
     for (int frame = 0; frame < n_frames; frame++){
         // start by creating the CM
        

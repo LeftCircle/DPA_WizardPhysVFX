@@ -162,6 +162,8 @@ unless it is represented by a separate prim. Operations can be chained.
 | **PhysVFX Shadow Region** | Creates a shadow region Xform and a red viewport guide. |
 | **PhysVFX Render and View** | Passes the scene through; saves a composed USDA, runs the renderer in the background, then opens the image viewer. |
 | **PhysVFX Shadow Cache** | Targets an existing region, saves its per-light shadow maps on demand, and enables disk-cache loading. |
+| **PhysVFX Velocity** | Authors a selectable constant, vector Perlin, or USD OpenVDB velocity field for advection. |
+| **PhysVFX Advection** | Replays the density and projected velocity from a start frame, with optional collision constraints and a gridded characteristic map. |
 | **PhysVFX Operation** | `union`, `intersection`, `cutout`, `add`, `subtract`, `pyro`, `noise_warp`, and `terrain_displace`. Authors `pbvfx:operation` and the ordered `pbvfx:inputs` relationship. Analytic operation fields are not clipped to operation bounds. |
 | **PhysVFX Camera** | Creates or edits a USD perspective Camera, authoring focal length, horizontal/vertical aperture, near/far clipping and zero aperture offsets. A toggleable green guide shows the near/far ray-distance boundaries. Place it with Houdini's transform tools. |
 | **PhysVFX Light** | Creates or edits a USD SphereLight's color, intensity, exposure, and optional `pbvfx:shadowKappa`. Place it with Houdini's transform tools. |
@@ -617,3 +619,61 @@ are displayed as zero when gamma is enabled. Changing gamma during continuous
 preview restarts its viewer for the new setting. Select an existing node and
 use **Refresh PhysVFX Parameters** to add the control. Rebuild dpa_imgviewer;
 custom viewers must support `--display-gamma` to use values other than 1.
+
+### Advecting a PhysVFX field or USD volume
+
+Use **PhysVFX Velocity** followed by **PhysVFX Advection** in a Solaris LOP
+network. These nodes author USD parameters; the PhysVFX renderer evaluates the
+simulation when it reads each exported USD scene.
+
+1. Place the source upstream. It can be a PhysVFX field, operation, wisp,
+   point-noise field, USD mesh, or a USD `Volume` whose `field:density`
+   relationship targets an `OpenVDBAsset` float grid. USD fog density is
+   expected to be positive; it is converted to PhysVFX's negative-inside
+   density convention. A named grid is read using the asset's `fieldName`.
+2. Create a **PhysVFX Velocity** node and choose **Constant**, **Fractal Sum
+   Perlin**, or **USD Volume Velocity**. For the last option, select a USD
+   Volume with `field:velocity` referencing a named OpenVDB Vec3S grid.
+   Staggered grids and other vector grid types are not supported. USD vector
+   values are treated as local vectors in stage units per second and transformed
+   by the OpenVDB asset prim's world transform. Base Velocity is added in world
+   space; Field Amplitude scales the selected noise or VDB velocity.
+3. Optionally create a PhysVFX field/operation or USD Volume as a stationary
+   collider. PhysVFX collision fields use negative values for solid; USD fog
+   density is converted to negative. A PhysVFX **Plane (Unbounded)** works as a
+   floor. An unbounded collider should not be separately rendered.
+4. Create **PhysVFX Advection**, set the source density, velocity, and optional
+   collider prim paths, and choose **Free Slip** or **No Slip**. Incompressible
+   FFT projection always runs initially and after each advection substep.
+   Collision uses the existing iterative FFT/solid constraint; both boundary
+   modes are grid approximations and the result can retain residual divergence.
+5. Set the world-space simulation bounds to contain the source and its motion.
+   Density outside the bounds or inside the collider is clipped (not conserved).
+   The FFT velocity domain is periodic, including at the top of a floor region.
+   The CM voxel size defaults to the selected source's density voxel size: a
+   USD VDB's voxel size, the object's density voxel override, or the render
+   settings density voxel size. Enable **Override CM Voxel Size** for another
+   resolution. Velocity Voxel Size controls the FFT grid independently.
+6. Connect the output into your scene and render with **PhysVFX Render and
+   View**, enabling **Render Frame Range** if desired. Simulation Start Frame
+   is the initial state; Current Frame defaults to `$F`. The USD stage time
+   codes per second determine the frame duration, modified by Simulation Time
+   Scale and Substeps. Each exported frame stores its frame number and the
+   renderer replays every intermediate step from the start frame. Frame skipping,
+   rendering an isolated later USD, and rendering frames out of order do not
+   require a previous render or pre-existing cache.
+
+The source density, initial velocity, collider, and simulation parameters are
+initial conditions and should remain static across exported frames. This replay
+uses the initial values present in each exported snapshot; it does not sample
+animated source parameters from the start frame. Use a TimeShift or otherwise
+freeze animated source data upstream. USD `field:density` and `field:velocity`
+VDB inputs must remain available to the renderer. Only density is loaded from a
+USD Volume (a separate USD color grid is not imported).
+
+This first implementation replays from the start for every USD frame instead of
+persisting simulation checkpoints. Long frame ranges can be expensive and
+repeated interpolation of the characteristic maps is approximate. In
+particular, the IGS method uses the existing rotation-only approximation, and
+clipping against a collision object can remove density. Increase substeps for
+fast motion, keep the bounds generous, and use coarser grid sizes for previews.

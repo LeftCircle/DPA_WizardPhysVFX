@@ -70,6 +70,23 @@ class HoudiniLOPTests(unittest.TestCase):
         finally:
             hou.setFrame(original_frame)
 
+    def test_advection_exports_current_frame_from_initial_parameters(self):
+        field = self.add('field')
+        field.parm('pv_path').set('/World/Density')
+        velocity = self.add('velocity', field)
+        node = self.add('advection', velocity)
+        node.parm('pv_density_path').set('/World/Density')
+        original_frame = hou.frame()
+        try:
+            for frame in (1, 5, 2):
+                hou.setFrame(frame)
+                prim = node.stage().GetPrimAtPath('/World/Advection')
+                self.assertEqual(prim.GetAttribute('pbvfx:advectionFrame').Get(), frame)
+                self.assertEqual(prim.GetAttribute('pbvfx:advectionStartFrame').Get(), 1)
+                self.assertEqual(prim.GetAttribute('pbvfx:advectionCMVoxel').Get(), 0.0)
+        finally:
+            hou.setFrame(original_frame)
+
     def test_render_view_lop_passes_stage_and_has_button(self):
         camera = self.add('camera')
         node = self.add('render_view', camera)

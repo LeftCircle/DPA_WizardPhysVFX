@@ -229,6 +229,7 @@ class SceneObject:
     cache_hit: bool = False
     color_field: object = None
     color_is_uniform: bool = True
+    density_voxel_size: float = None
 
 
 def _display_color(prim):
@@ -271,6 +272,13 @@ def _world_to_local(field, matrix, scale, path, color=False):
 
 ISF_TYPES = ('isf_sphere', 'isf_torus', 'isf_cone', 'isf_box', 'isf_icosahedron',
              'isf_steiner_patch', 'isf_ellipse', 'isf_cylinder')
+
+
+def _transformed_voxel_size(voxel, matrix, unit_scale):
+    """Smallest transformed axis spacing for a scalar, uniformly spaced grid."""
+    lengths = [_length(_vec(matrix.TransformDir(Gf.Vec3d(*axis)))) for axis in
+               ((1, 0, 0), (0, 1, 0), (0, 0, 1))]
+    return _positive(voxel * min(lengths) * unit_scale, 'transformed density voxel size')
 
 
 def _transformed_bounds(matrix, half_extent, unit_scale):
@@ -470,7 +478,8 @@ def get_mesh_object(prim, settings, volume_meters_per_unit=1.0, stamp_cache=None
     rgb = _display_color(prim)
     bounds_min, bounds_max = mesh_world_bounds(prim, volume_meters_per_unit)
     item = SceneObject(str(prim.GetPath()), 'mesh', field, fx.Color(*rgb, 0), rgb,
-                       bounds_min=bounds_min, bounds_max=bounds_max, cache_hit=hit)
+                       bounds_min=bounds_min, bounds_max=bounds_max, cache_hit=hit,
+                       density_voxel_size=(grid.voxel_size if hit else voxel_size))
     if hit:
         _include_grid_bounds(item, grid)
     return item
@@ -577,7 +586,8 @@ def get_wisp_object(prim, cache, settings, unit_scale, stamp_cache=None, preview
     color_field = _world_to_local(fx.make_grid_field(color_grid), matrix, unit_scale, prim.GetPath(), color=True)
     return SceneObject(str(prim.GetPath()), 'wisp', field, fx.Color(*rgb, 0), rgb,
                        bounds_min=bounds_min, bounds_max=bounds_max, stamped=True, is_density=True, cache_hit=hit,
-                       color_field=color_field, color_is_uniform=False)
+                       color_field=color_field, color_is_uniform=False,
+                       density_voxel_size=_transformed_voxel_size(voxel, matrix, unit_scale))
 
 
 def get_wisp_spline_object(prim, cache, settings, unit_scale, stamp_cache=None, preview=None):
@@ -661,7 +671,8 @@ def get_wisp_spline_object(prim, cache, settings, unit_scale, stamp_cache=None, 
     color_field = _world_to_local(fx.make_grid_field(color_grid), matrix, unit_scale, prim.GetPath(), color=True)
     return SceneObject(path, 'wisp_spline', field, fx.Color(*rgb, 0), rgb,
                        bounds_min=bounds_min, bounds_max=bounds_max, stamped=True, is_density=True, cache_hit=hit,
-                       color_field=color_field, color_is_uniform=False)
+                       color_field=color_field, color_is_uniform=False,
+                       density_voxel_size=_transformed_voxel_size(voxel, matrix, unit_scale))
 
 
 def _prepare_object(prim, item, settings, stamp_cache=None, matrix=None, unit_scale=1.0, preview=None):
@@ -687,6 +698,7 @@ def _prepare_object(prim, item, settings, stamp_cache=None, matrix=None, unit_sc
             item.field = fx.make_grid_field(grid)
             item.stamped = True
             item.cache_hit = True
+            item.density_voxel_size = grid.voxel_size
             _include_grid_bounds(item, grid)
             return item
         voxel_size = _object_voxel_size(prim, settings, unit_scale, preview.voxel_multiplier if preview else 1.0)
@@ -698,6 +710,7 @@ def _prepare_object(prim, item, settings, stamp_cache=None, matrix=None, unit_sc
             grid = fx.stamp_grid_parallel(voxel_size, 3.0 * voxel_size, item.field, bounds)
         item.field = fx.make_grid_field(grid)
         item.stamped = True
+        item.density_voxel_size = voxel_size
         if stamp_cache:
             stamp_cache.save(prim, grid)
     return item
@@ -892,7 +905,8 @@ def get_point_noise_object(prim, cache, settings, unit_scale, stamp_cache=None, 
     rgb = tuple(colors[0])
     return SceneObject(path, 'point_noise', fx.make_grid_field(grid), fx.Color(*rgb, 0), rgb,
                        bounds_min=lo, bounds_max=hi, stamped=True, is_density=True, cache_hit=hit,
-                       color_field=fx.make_grid_field(color_grid), color_is_uniform=False)
+                       color_field=fx.make_grid_field(color_grid), color_is_uniform=False,
+                       density_voxel_size=grid.voxel_size)
 
 
 def _build_wisp_objects(prims, settings, scale, cache_dir, preview, static_cache_dir=None):
@@ -924,6 +938,161 @@ def _build_wisp_objects(prims, settings, scale, cache_dir, preview, static_cache
         return dict(executor.map(build, wisps))
 
 
+def _is_usd_volume(prim):
+    return getattr(prim, 'GetTypeName', lambda: '')() == 'Volume'
+
+
+def _usd_volume_asset(stage, prim, field_name):
+    path = str(prim.GetPath())
+    rel = prim.GetRelationship('field:' + field_name)
+    targets = [str(p) for p in rel.GetTargets()] if rel else []
+    if len(targets) != 1:
+        raise ValueError(f'{path}: USD Volume requires one field:{field_name} target')
+    asset_prim = stage.GetPrimAtPath(targets[0])
+    if not asset_prim or getattr(asset_prim, 'GetTypeName', lambda: '')() != 'OpenVDBAsset':
+        raise ValueError(f'{path}: field:{field_name} must target an OpenVDBAsset')
+    file_attr = asset_prim.GetAttribute('filePath')
+    asset = file_attr.Get() if file_attr else None
+    if not asset:
+        raise ValueError(f'{targets[0]}: OpenVDB filePath is required')
+    resolved = getattr(asset, 'resolvedPath', '') or ''
+    raw = getattr(asset, 'path', str(asset))
+    filename = resolved or (raw if os.path.isabs(raw) else '')
+    if not filename:
+        raise ValueError(f'{targets[0]}: OpenVDB asset path {raw!r} could not be resolved')
+    name_attr = asset_prim.GetAttribute('fieldName')
+    name = str(name_attr.Get() or field_name) if name_attr else field_name
+    return asset_prim, filename, name
+
+
+def _usd_volume_object(stage, prim, cache, scale):
+    """Load a USD Volume's named OpenVDB density as a negative density field."""
+    path = str(prim.GetPath())
+    asset_prim, filename, name = _usd_volume_asset(stage, prim, 'density')
+    with _timed(f'Load USD volume {path} ({name})'):
+        grid = fx.load_named_float_grid(str(filename), name)
+    bounds = grid.active_world_bounds()
+    if bounds is None:
+        raise ValueError(f'{path}: OpenVDB density grid is empty')
+    voxel = _positive(grid.voxel_size, 'OpenVDB density voxel size')
+    lo, hi = bounds
+    matrix = cache.GetLocalToWorldTransform(asset_prim)
+    corners = [_vec(matrix.Transform(Gf.Vec3d(x, y, z)), scale)
+               for x in (lo[0]-voxel, hi[0]+voxel)
+               for y in (lo[1]-voxel, hi[1]+voxel)
+               for z in (lo[2]-voxel, hi[2]+voxel)]
+    bounds_min = tuple(min(p[i] for p in corners) for i in range(3))
+    bounds_max = tuple(max(p[i] for p in corners) for i in range(3))
+    density_voxel = _transformed_voxel_size(voxel, matrix, scale)
+    # USD/Houdini fog density is normally positive; PhysVFX density is negative.
+    field = _world_to_local(fx.negate(fx.make_grid_field(grid)), matrix, scale, str(asset_prim.GetPath()))
+    rgb = _display_color(prim)
+    return SceneObject(path, 'usd_volume', field, fx.Color(*rgb, 0), rgb,
+                       bounds_min=bounds_min, bounds_max=bounds_max, is_density=True,
+                       density_voxel_size=density_voxel)
+
+
+def _relationship_target(prim, name, required=True):
+    rel = prim.GetRelationship('pbvfx:' + name)
+    targets = [str(target) for target in rel.GetTargets()] if rel else []
+    if len(targets) > 1 or (required and len(targets) != 1):
+        raise ValueError(f'{prim.GetPath()}: pbvfx:{name} requires {"one target" if required else "at most one target"}')
+    return targets[0] if targets else None
+
+
+def _initial_advection_velocity(stage, prim, scale):
+    path = _relationship_target(prim, 'velocityInput')
+    velocity = stage.GetPrimAtPath(path)
+    if not velocity:
+        raise ValueError(f'{prim.GetPath()}: velocity prim {path} does not exist')
+    kind = str(_custom(velocity, 'velocityKind', ''))
+    base = _fxvec(_vec(_custom(velocity, 'velocityBase', (0, 0, 0)), scale))
+    if kind == 'constant':
+        return fx.make_constant(base)
+    amplitude = _positive(_custom(velocity, 'velocityNoiseAmplitude', 1.0), 'velocity amplitude', allow_zero=True)
+    if kind == 'vdb':
+        volume_path = _relationship_target(velocity, 'velocityVolume')
+        volume = stage.GetPrimAtPath(volume_path)
+        if not volume or not _is_usd_volume(volume):
+            raise ValueError(f'{path}: velocity input must reference a USD Volume')
+        asset, filename, name = _usd_volume_asset(stage, volume, 'velocity')
+        with _timed(f'Load USD velocity {volume_path} ({name})'):
+            grid = fx.load_named_vector_grid(str(filename), name)
+        matrix = UsdGeom.XformCache(Usd.TimeCode.Default()).GetLocalToWorldTransform(asset)
+        determinant = float(matrix.GetDeterminant())
+        if not math.isfinite(determinant) or abs(determinant) < 1e-12:
+            raise ValueError(f'{volume_path}: singular velocity transform')
+        inverse = matrix.GetInverse()
+        origin = _vec(inverse.Transform(Gf.Vec3d(0, 0, 0)))
+        axes = []
+        world_axes = []
+        for axis in ((1, 0, 0), (0, 1, 0), (0, 0, 1)):
+            p = _vec(inverse.Transform(Gf.Vec3d(*(x / scale for x in axis))))
+            axes.append(tuple(p[i] - origin[i] for i in range(3)))
+            world_axes.append(_vec(matrix.TransformDir(Gf.Vec3d(*axis)), scale))
+        return fx.affine_transform_velocity_field(fx.make_vector_grid_field(grid), _fxvec(origin),
+            *(_fxvec(axis) for axis in axes), *(_fxvec(axis) for axis in world_axes), base, amplitude)
+    if kind != 'perlin':
+        raise ValueError(f'{path}: expected a PhysVFX Velocity prim')
+    roughness = _positive(_custom(velocity, 'velocityNoiseRoughness', 0.5), 'velocity roughness', allow_zero=True)
+    octaves = _positive(_custom(velocity, 'velocityNoiseOctaves', 3.0), 'velocity octaves')
+    frequency = _positive(_custom(velocity, 'velocityNoiseFrequency', 1.0), 'velocity frequency') / scale
+    jump = _positive(_custom(velocity, 'velocityNoiseFrequencyJump', 2.0), 'velocity frequency jump')
+    translation = _fxvec(_vec(_custom(velocity, 'velocityNoiseTranslation', (0, 0, 0)), scale))
+    amplitude *= scale
+    return fx.make_advection_velocity(fx.FSVals(roughness, octaves, translation, frequency, jump), base, amplitude)
+
+
+def _run_advection(stage, prim, source, collider, settings, scale, preview):
+    path = str(prim.GetPath())
+    lo = _vec(_custom(prim, 'advectionBoundsMin', (-2, -2, -2)), scale)
+    hi = _vec(_custom(prim, 'advectionBoundsMax', (2, 2, 2)), scale)
+    if any(a >= b for a, b in zip(lo, hi)):
+        raise ValueError(f'{path}: invalid simulation bounds')
+    voxel = _positive(_custom(prim, 'advectionVelocityVoxel', 0.1), 'velocity voxel size') * scale
+    override = _positive(_custom(prim, 'advectionCMVoxel', 0.0), 'CM voxel size', allow_zero=True)
+    source_prim = stage.GetPrimAtPath(source.path)
+    multiplier = preview.voxel_multiplier if preview else 1.0
+    source_voxel = (source.density_voxel_size if source.density_voxel_size is not None
+                    else _object_voxel_size(source_prim, settings, scale, multiplier))
+    cm_voxel = override * scale if override else source_voxel
+    dims = tuple(max(1, math.ceil((b - a) / voxel - 1e-9)) for a, b in zip(lo, hi))
+    start = int(_custom(prim, 'advectionStartFrame', 1))
+    frame = int(_custom(prim, 'advectionFrame', start))
+    substeps = int(_custom(prim, 'advectionSubsteps', 1))
+    igs_steps = int(_custom(prim, 'advectionIGSSteps', 3))
+    iterations = int(_custom(prim, 'advectionIterations', 10))
+    if min(substeps, igs_steps, iterations) < 1:
+        raise ValueError(f'{path}: simulation step and projection counts must be positive')
+    time_scale = _positive(_custom(prim, 'advectionTimeScale', 1.0), 'simulation time scale')
+    fps = _positive(stage.GetTimeCodesPerSecond(), 'stage time codes per second')
+    dt = time_scale / (fps * substeps)
+    boundary = str(_custom(prim, 'advectionBoundary', 'free_slip'))
+    modes = {'free_slip': fx.CollisionBoundaryMode.FreeSlip, 'no_slip': fx.CollisionBoundaryMode.NoSlip}
+    if boundary not in modes:
+        raise ValueError(f'{path}: unsupported collision boundary {boundary!r}')
+    collision = collider.field if collider is not None else None
+    lower, upper = _fxvec(lo), _fxvec(hi)
+    with _timed(f'Project initial velocity {path}'):
+        velocity = fx.project_advection_velocity(_initial_advection_velocity(stage, prim, scale), lower, *dims,
+                                                  voxel, collision, iterations, modes[boundary])
+    field = fx.clip_advection_field(source.field, collision, lower, upper, source.is_density)
+    color = source.color_field
+    count = max(0, frame - start) * substeps
+    for step in range(count):
+        with _timed(f'Advection {path} step {step + 1}/{count}'):
+            cm = fx.make_stamped_advection_map(velocity, dt, igs_steps, lower, upper, cm_voxel)
+            field = fx.clip_advection_field(fx.make_warp_field(field, cm), collision, lower, upper, source.is_density)
+            if color is not None and not source.color_is_uniform:
+                color = fx.make_warp_field(color, cm)
+            advected_velocity = fx.make_warp_field(velocity, cm)
+            velocity = fx.project_advection_velocity(advected_velocity, lower, *dims, voxel,
+                                                     collision, iterations, modes[boundary])
+    return SceneObject(path, 'advect', field, source.color, source.rgb, bounds_min=lo, bounds_max=hi,
+                       is_density=source.is_density, color_field=color, color_is_uniform=source.color_is_uniform,
+                       density_voxel_size=source_voxel)
+
+
 def get_scene_objects(stage, settings, volume_meters_per_unit=1.0, cache_dir="cache", preview=None, static_cache_dir=None):
     """Resolve geometry and operation relationships; return unconsumed roots."""
     scale = _unit_scale(stage, volume_meters_per_unit)
@@ -933,6 +1102,12 @@ def get_scene_objects(stage, settings, volume_meters_per_unit=1.0, cache_dir="ca
     prims = [p for p in stage.Traverse() if not _custom(p, 'preview', False)]
     operations = {}
     objects = {}
+    volume_inputs = set()
+    for candidate in prims:
+        if _custom(candidate, 'operation', None) == 'advect':
+            for relationship in ('inputs', 'collisionInput'):
+                target = _relationship_target(candidate, relationship, required=(relationship == 'inputs'))
+                if target: volume_inputs.add(target)
     # Reject ambiguous names before creating any cache files.
     for prim in prims:
         if (_custom(prim, 'field_type', None) in ('wisp', 'wisp_spline', 'point_noise') or
@@ -950,7 +1125,9 @@ def get_scene_objects(stage, settings, volume_meters_per_unit=1.0, cache_dir="ca
             raise ValueError(f'{path}: unknown pbvfx:field_type {field_type!r}')
         if field_type and _custom(prim, 'isf_type', None) is not None:
             raise ValueError(f'{path}: choose either pbvfx:field_type or pbvfx:isf_type')
-        if field_type == 'point_noise':
+        if path in volume_inputs and _is_usd_volume(prim):
+            item = _usd_volume_object(stage, prim, cache, scale)
+        elif field_type == 'point_noise':
             item = get_point_noise_object(prim, cache, settings, scale, stamp_cache, preview)
         elif field_type == 'wisp':
             item = wisp_objects[path]
@@ -964,6 +1141,10 @@ def get_scene_objects(stage, settings, volume_meters_per_unit=1.0, cache_dir="ca
             item = get_isf_object(prim, cache, scale)
         if item is None and prim.IsA(UsdGeom.Mesh):
             item = get_mesh_object(prim, settings, volume_meters_per_unit, stamp_cache, scale, preview)
+        elif item is None and _is_usd_volume(prim):
+            # A velocity-only or otherwise unrelated USD Volume is not a
+            # renderable scalar field unless referenced by an advection node.
+            continue
         elif item is None and prim.IsA(UsdGeom.Gprim):
             raise ValueError(f'{path}: untagged geometry must be a USD Mesh')
         if item is not None:
@@ -980,6 +1161,22 @@ def get_scene_objects(stage, settings, volume_meters_per_unit=1.0, cache_dir="ca
         if path not in operations:
             raise ValueError(f'{path}: field operation input does not reference a field prim')
         prim, name = operations[path]
+        if name == 'advect':
+            density_path = _relationship_target(prim, 'inputs')
+            collision_path = _relationship_target(prim, 'collisionInput', required=False)
+            if collision_path == density_path:
+                raise ValueError(f'{path}: collision and density must be different fields')
+            active.add(path)
+            try:
+                source = resolve(density_path)
+                collider = resolve(collision_path) if collision_path else None
+            finally:
+                active.remove(path)
+            consumed.add(density_path)
+            if collision_path and not bool(_custom(prim, 'advectionRenderCollider', False)):
+                consumed.add(collision_path)
+            objects[path] = _ensure_color_grid(_run_advection(stage, prim, source, collider, settings, scale, preview), settings)
+            return objects[path]
         if name not in FIELD_OPERATIONS:
             raise ValueError(f'{path}: unknown field operation {name!r}')
         count, callback, policy = FIELD_OPERATIONS[name]

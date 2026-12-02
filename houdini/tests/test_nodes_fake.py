@@ -139,6 +139,15 @@ def make_hou():
 
 
 class NodeConstructionTests(unittest.TestCase):
+    def test_advection_frame_parameter_is_time_dependent(self):
+        hou = make_hou(); network = Network('lop')
+        with patch.dict(sys.modules, {'hou': hou}):
+            node = create_node('advection', network=network)
+            frame = node.groups.find('pv_current_frame')
+            self.assertEqual(frame.kwargs['default_expression'], ('$F',))
+            self.assertEqual(node.parm('pv_start_frame').eval(), 1)
+            self.assertFalse(node.parm('pv_override_cm_voxel').eval())
+
     def test_refresh_adds_point_noise_seed_and_translation(self):
         hou = make_hou(); network = Network('lop')
         with patch.dict(sys.modules, {'hou': hou}):
@@ -634,7 +643,7 @@ class NodeConstructionTests(unittest.TestCase):
         refs = {node.attrib['name'] for node in root.findall('./toolshelf/memberTool')}
         tools = {node.attrib['name'] for node in root.findall('./tool')}
         self.assertEqual(refs, tools)
-        self.assertEqual(len(tools), 11)
+        self.assertEqual(len(tools), 13)
         for script in root.findall('./tool/script'):
             self.assertTrue('physvfx_houdini.create_node(' in script.text or
                             'physvfx_houdini.refresh_selected_nodes()' in script.text)

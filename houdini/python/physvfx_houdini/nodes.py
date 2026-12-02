@@ -8,6 +8,8 @@ from .spline_channels import CHANNELS, resolve_guides
 _render_jobs = {}
 
 NODE_LABELS = {
+    'velocity': 'PhysVFX Velocity',
+    'advection': 'PhysVFX Advection',
     'point_noise': 'PhysVFX Point Noise',
     'render_view': 'PhysVFX Render and View',
     'shadow_cache': 'PhysVFX Shadow Cache',
@@ -24,6 +26,9 @@ NODE_LABELS = {
 def _template(hou, spec):
     name = 'pv_' + spec.name
     help_text = spec.help
+    if spec.kind == 'frame':
+        return hou.IntParmTemplate(name, spec.label, 1, default_value=(spec.default,),
+                                   default_expression=('$F',), help=help_text)
     if spec.kind == 'button':
         callback = 'render_and_view' if spec.name == 'render_view' else 'save_shadow_cache'
         return hou.ButtonParmTemplate(name, spec.label, help=help_text,

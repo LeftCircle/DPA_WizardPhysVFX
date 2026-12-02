@@ -109,6 +109,28 @@ class AuthoringContractTests(unittest.TestCase):
         self.addCleanup(self.modules.stop)
         self.stage = Stage()
 
+    def test_advection_authors_velocity_relationships_and_frame(self):
+        velocity = defaults('velocity')
+        author(self.stage, 'velocity', velocity)
+        self.stage.DefinePrim('/World/Input', 'Mesh')
+        self.stage.DefinePrim('/World/Collider', 'Mesh')
+        v = defaults('advection')
+        v.update(density_path='/World/Input', collision_path='/World/Collider', current_frame=8,
+                 boundary_mode='no_slip')
+        prim = author(self.stage, 'advection', v)
+        self.assertEqual(prim.attrs['pbvfx:operation'].Get(), 'advect')
+        self.assertEqual(prim.attrs['pbvfx:advectionFrame'].Get(), 8)
+        self.assertEqual(prim.attrs['pbvfx:advectionCMVoxel'].Get(), 0)
+        self.assertEqual(prim.attrs['pbvfx:advectionBoundary'].Get(), 'no_slip')
+        self.assertEqual(prim.rels['pbvfx:inputs'].GetTargets(), ['/World/Input'])
+        self.assertEqual(prim.rels['pbvfx:velocityInput'].GetTargets(), ['/World/Velocity'])
+        self.assertEqual(prim.rels['pbvfx:collisionInput'].GetTargets(), ['/World/Collider'])
+        v['override_cm_voxel'], v['cm_voxel'] = True, 0.2
+        author(self.stage, 'advection', v)
+        self.assertEqual(prim.attrs['pbvfx:advectionCMVoxel'].Get(), 0.2)
+        v['collision_path'] = '/World/Input'
+        with self.assertRaises(AuthoringError): author(self.stage, 'advection', v)
+
     def test_wisp_spline_flow_offset_is_authored_and_checked(self):
         from physvfx_houdini.spline_channels import default_guides
         values = defaults('wisp_spline')

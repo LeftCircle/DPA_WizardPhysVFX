@@ -7,12 +7,22 @@
     <memberTool name="physvfx_shadow_region"/>
     <memberTool name="physvfx_shadow_cache"/>
     <memberTool name="physvfx_operation"/>
+    <memberTool name="physvfx_velocity"/>
+    <memberTool name="physvfx_advection"/>
     <memberTool name="physvfx_camera"/>
     <memberTool name="physvfx_light"/>
     <memberTool name="physvfx_settings"/>
     <memberTool name="physvfx_render_view"/>
     <memberTool name="physvfx_refresh"/>
   </toolshelf>
+  <tool name="physvfx_velocity" label="PhysVFX Velocity" icon="LOP_python">
+    <script scriptType="python"><![CDATA[import physvfx_houdini
+physvfx_houdini.create_node('velocity')]]></script>
+  </tool>
+  <tool name="physvfx_advection" label="PhysVFX Advection" icon="LOP_python">
+    <script scriptType="python"><![CDATA[import physvfx_houdini
+physvfx_houdini.create_node('advection')]]></script>
+  </tool>
   <tool name="physvfx_field" label="PhysVFX Field" icon="LOP_python">
     <script scriptType="python"><![CDATA[import physvfx_houdini
 physvfx_houdini.create_node('field')]]></script>

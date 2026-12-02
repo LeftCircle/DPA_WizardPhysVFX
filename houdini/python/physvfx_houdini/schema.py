@@ -84,6 +84,38 @@ def spline_range_fields(channels):
 
 
 PARAMETERS = {
+    'velocity': (("Initial Velocity", (
+        P('path', 'Velocity Prim Path', 'string', '/World/Velocity'),
+        P('velocity_type', 'Velocity Type', 'menu', 'perlin', choices=(('perlin', 'Fractal Sum Perlin'), ('constant', 'Constant'), ('vdb', 'USD Volume Velocity'))),
+        P('velocity_volume', 'USD Velocity Volume Prim Path', 'string', '', 'USD Volume with a field:velocity OpenVDB asset; supported for non-staggered Vec3S grids.'),
+        P('velocity_base', 'Base Velocity', 'vector', (0.0, 0.0, 0.0), 'World-space velocity in stage units per second.'),
+        P('velocity_amplitude', 'Velocity Field Amplitude', 'float', 1.0, 'Scales the selected noise or VDB field; Perlin amplitude is in stage units per second.'),
+        P('roughness', 'Roughness', 'float', 0.5),
+        P('octaves', 'Octaves', 'float', 3.0),
+        P('frequency', 'Frequency', 'float', 1.0),
+        P('frequency_jump', 'Frequency Jump', 'float', 2.0),
+        P('translation', 'Noise Translation', 'vector', (0.0, 0.0, 0.0)),
+    )),),
+    'advection': (("Advection", (
+        P('path', 'Output Prim Path', 'string', '/World/Advection'),
+        P('density_path', 'Initial Density Prim Path', 'string', '', 'PhysVFX field, operation, wisp, point noise, USD mesh or USD Volume with a density OpenVDB asset.'),
+        P('velocity_path', 'Initial Velocity Prim Path', 'string', '/World/Velocity', 'Path authored by a PhysVFX Velocity node.'),
+        P('collision_path', 'Collision Prim Path', 'string', '', 'Optional negative-inside PhysVFX field, operation, or USD fog volume.'),
+        P('render_collider', 'Render Collision Field', 'toggle', False, 'Keep the collider as a separate rendered object; it must have finite bounds.'),
+        P('boundary_mode', 'Collision Boundary', 'menu', 'free_slip', choices=(('free_slip', 'Free Slip'), ('no_slip', 'No Slip'))),
+        P('boundary_iterations', 'Boundary Projection Iterations', 'int', 10),
+        P('start_frame', 'Simulation Start Frame', 'int', 1),
+        P('current_frame', 'Current Frame', 'frame', 1, 'Automatically evaluates $F; the exported USD stores this frame.'),
+        P('time_scale', 'Simulation Time Scale', 'float', 1.0, 'Elapsed seconds per frame are this scale divided by stage time codes per second.'),
+        P('substeps', 'Simulation Substeps per Frame', 'int', 1),
+        P('igs_steps', 'Characteristic Map Integration Steps', 'int', 3),
+    )), ("Simulation Grid", (
+        P('bounds_min', 'Simulation Bounds Minimum (World)', 'vector', (-2.0, -2.0, -2.0)),
+        P('bounds_max', 'Simulation Bounds Maximum (World)', 'vector', (2.0, 2.0, 2.0)),
+        P('velocity_voxel', 'Velocity Voxel Size', 'float', 0.1, 'World-space periodic FFT grid voxel size in stage units.'),
+        P('override_cm_voxel', 'Override CM Voxel Size', 'toggle', False),
+        P('cm_voxel', 'CM Voxel Size', 'float', 0.025, 'When override is off the selected density voxel size is used.'),
+    ))),
     'point_noise': (("Point Noise", (
         P('path', 'Point Cloud Prim Path', 'string', '/World/points'),
         P('radius', 'Default Radius', 'float', 1.0),

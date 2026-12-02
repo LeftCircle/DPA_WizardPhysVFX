@@ -12,7 +12,7 @@ void render_gradient_stretch_cm_with_fft_incompressibility(
     int shadow_voxels_per_side = 50;
     int density_voxels_per_side = 250;
     RenderSettings rs;
-    rs.model_halfsize = 2.0;
+    rs.model_halfsize = 1.5;
     rs.cam_dist = 4.5;
 
     rs.near_dist = 0;//rs.cam_dist - rs.model_halfsize * 2;
@@ -38,7 +38,12 @@ void render_gradient_stretch_cm_with_fft_incompressibility(
     // Now create a velocity field from perlin noise
     const FSVals fsvals(0.5, 3, {}, 3, 2);
     const Vector noise_pos(0.1, 0.1, 0.1);
-    auto velocity_noise = fspn<Vector, Vector>(fsvals, noise_pos);
+    // we have to stamp velocity noise to a grid
+    auto noise_grid = create_grid<Vector>(rs.get_density_vs());
+    auto stamp_func = [&fsvals](const Vector& p){
+        return fspn<Vector, Vector>(fsvals, p);
+    };
+    stamp_grid<Vector>(noise_grid, stamp_func, [](const Vector& v){return true;}, rs.get_density_bounds());
 
     // now make it incompressible with fftw
     auto incompressible_vel = nullptr; // not sure how to do this yet
@@ -50,8 +55,7 @@ void render_gradient_stretch_cm_with_fft_incompressibility(
     const float n_steps = 3;
     for (int frame = 0; frame < n_frames; frame++){
         // start by creating the CM
-        auto cm = gradient_stretch(incompressible_vel, dt, 3);
-        dens = advect_cm(dens, cm, dt);
+       
         
         // Now create shadow maps and render
         PointLight key(Color(1.0, 0.001, 0.001, 0), rotation(Vector(0, 1.5 * hw, 1.5 * hw), Vector(0, 1, 0), 0), rs.shadow_kappa);
@@ -64,7 +68,13 @@ void render_gradient_stretch_cm_with_fft_incompressibility(
         std::vector<GridPtr<float>> dsms = {key_grid, fill_grid, rim_grid};
     
         auto filename = path + name + "." + StringFuncs::get_zero_padded_number_string(frame, 4) + ".exr";
-        time_func("render", cpu_render_frame_unoptimized, rs, dens, color, dsms, lights, cam, filename);   
+        time_func("render", cpu_render_frame_unoptimized, rs, dens, color, dsms, lights, cam, filename);
+        // Now update the cm/velocity field
+        auto cm = gradient_stretch(incompressible_vel, dt, 3);
+        dens = advect_cm(dens, cm);
+        incompressible_vel = make_warp_field<Vector>(incompressible_vel, cm);
+        incompressible_vel = sample_project_and_wrap(incompressible_vel);
+
     }
 
 }

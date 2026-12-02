@@ -5,15 +5,15 @@
 namespace lux{
 
 
-vspf advect_cm(const vspf& dens, const vspv& cm, float dt){
-    auto gx = make_warp_field(dens, cm * make_constant<float>(dt));
+vspf advect_cm(const vspf& dens, const vspv& cm){
+    auto gx = make_warp_field(dens, cm);
     return gx;
 }
 
 vspv gradient_stretch(const vspv& velocity_field, float timestep, int n_steps){
     //float dt = dt / pow(2, n_steps);
     const double dt = timestep/(n_steps+1);
-    auto eval = [&](const Vector& p){
+    auto eval = [velocity_field, dt, n_steps](const Vector& p){
         Vector u = velocity_field->eval(p);
         Matrix gu = velocity_field->grad(p);
         Vector X = p;
@@ -29,7 +29,7 @@ vspv gradient_stretch(const vspv& velocity_field, float timestep, int n_steps){
         return X;
     };
 
-    auto grad = [&](const Vector& P){
+    auto grad = [velocity_field, dt, n_steps](const Vector& P){
         Vector u = velocity_field->eval(P);
         Vector X = P;
         Matrix gu = velocity_field->grad(P);

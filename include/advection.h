@@ -15,7 +15,7 @@ namespace lux{
 // }
 
 // Advection through a characteristic map
-vspf advect_cm(const vspf& dens, const vspv& cm, float dt);
+vspf advect_cm(const vspf& dens, const vspv& cm);
 vspv gradient_stretch(const vspv& velocity_field, float timestep, int n_steps);
 
 

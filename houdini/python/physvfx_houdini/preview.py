@@ -6,6 +6,45 @@ SURFACE_CHILD = '__physvfx_surface'
 CAMERA_CHILD = '__physvfx_camera_range'
 PLANE_CHILD = '__physvfx_plane_grid'
 SPLINE_CHILD = '__physvfx_spline_guide'
+ADVECTION_CHILD = '__physvfx_advection_bounds'
+
+
+def author_advection_bounds_preview(stage, prim, lo, hi, show=True):
+    """Draw the authored world-space advection bounds, independent of parent transforms."""
+    from pxr import Gf, Sdf, UsdGeom
+    path = str(prim.GetPath()) + '/' + ADVECTION_CHILD
+    proxy = stage.GetPrimAtPath(path)
+    if proxy:
+        marker = proxy.GetAttribute('pbvfx:preview')
+        if not marker or marker.Get() is not True or not proxy.IsA(UsdGeom.BasisCurves):
+            raise ValueError(f'{path}: reserved preview path is already in use')
+    if not show:
+        if proxy:
+            UsdGeom.Imageable(proxy).CreateVisibilityAttr().Set(UsdGeom.Tokens.invisible)
+        return
+    if not proxy:
+        proxy = stage.DefinePrim(path, 'BasisCurves')
+    if not proxy:
+        raise ValueError(f'{path}: could not create advection bounds preview')
+    proxy.CreateAttribute('pbvfx:preview', Sdf.ValueTypeNames.Bool, custom=True).Set(True)
+    # Bounds are world-space, even if transforms are applied downstream.
+    UsdGeom.Xformable(proxy).SetResetXformStack(True)
+    vertices = [(x, y, z) for z in (lo[2], hi[2]) for y in (lo[1], hi[1])
+                for x in (lo[0], hi[0])]
+    edges = ((0, 1), (2, 3), (4, 5), (6, 7), (0, 2), (1, 3),
+             (4, 6), (5, 7), (0, 4), (1, 5), (2, 6), (3, 7))
+    geom = UsdGeom.BasisCurves(proxy)
+    geom.CreateTypeAttr().Set(UsdGeom.Tokens.linear)
+    geom.CreateCurveVertexCountsAttr().Set([2] * len(edges))
+    geom.CreatePointsAttr().Set([Gf.Vec3f(*vertices[i]) for edge in edges for i in edge])
+    width = max(max(hi[i] - lo[i] for i in range(3)) * 0.005, 0.002)
+    geom.CreateWidthsAttr().Set([width])
+    geom.SetWidthsInterpolation(UsdGeom.Tokens.constant)
+    geom.CreateExtentAttr().Set([Gf.Vec3f(*(x - width / 2 for x in lo)),
+                                 Gf.Vec3f(*(x + width / 2 for x in hi))])
+    UsdGeom.PrimvarsAPI(proxy).CreatePrimvar('displayColor', Sdf.ValueTypeNames.Color3fArray,
+                                            UsdGeom.Tokens.constant).Set([Gf.Vec3f(0.2, 0.8, 1.0)])
+    UsdGeom.Imageable(proxy).CreateVisibilityAttr().Set(UsdGeom.Tokens.inherited)
 
 
 def author_wisp_spline_preview(stage, prim, positions, values, line_positions=None):

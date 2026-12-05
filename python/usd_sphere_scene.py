@@ -8,6 +8,7 @@ import os
 import re
 import tempfile
 import time
+import sys
 from contextlib import contextmanager
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
@@ -1043,6 +1044,144 @@ def _initial_advection_velocity(stage, prim, scale):
     return fx.make_advection_velocity(fx.FSVals(roughness, octaves, translation, frequency, jump), base, amplitude)
 
 
+def _advection_cache_key(stage, prim, settings):
+    """Hash velocity/collider inputs, including referenced file contents.
+
+    Density is a passive tracer: it does not affect the simulated velocity or
+    maps. It is applied afresh to the cached maps on every render.
+    """
+    digest = hashlib.sha256()
+    def feed(value):
+        data = str(value).encode('utf-8')
+        digest.update(len(data).to_bytes(8, 'little'))
+        digest.update(data)
+    def file_hash(filename):
+        with open(filename, 'rb') as stream:
+            while True:
+                chunk = stream.read(1024 * 1024)
+                if not chunk:
+                    break
+                digest.update(chunk)
+    feed('physvfx-advection-map-cache-v1')
+    feed(sys.byteorder)
+    feed(json.dumps(settings, sort_keys=True))
+    # Include implementation versions, so rebuilding the extension or updating
+    # the renderer cannot silently reuse results produced by older algorithms.
+    for filename in (__file__, getattr(fx, '__file__', None)):
+        if filename and os.path.isfile(filename):
+            file_hash(filename)
+    xforms = UsdGeom.XformCache(Usd.TimeCode.Default())
+    visited = set()
+    def visit(path):
+        path = str(path)
+        if path in visited:
+            return
+        visited.add(path)
+        item = stage.GetPrimAtPath(path)
+        if not item:
+            raise ValueError(f'{prim.GetPath()}: cache input {path} does not exist')
+        if (_custom(item, 'stamp', False) or item.IsA(UsdGeom.Mesh) or
+                _custom(item, 'field_type', '') in ('wisp', 'wisp_spline', 'point_noise')):
+            raise ValueError(f'{path}: advection caching does not support a stamped or mesh collider; disable the cache or use an analytic collider')
+        feed(path)
+        feed(item.GetTypeName())
+        feed(xforms.GetLocalToWorldTransform(item))
+        for attr in sorted(item.GetAttributes(), key=lambda a: a.GetName()):
+            if not attr.HasAuthoredValueOpinion():
+                continue
+            value = attr.Get()
+            feed(attr.GetName())
+            feed(repr(value))
+            if hasattr(value, 'path') and hasattr(value, 'resolvedPath') and value.path:
+                filename = value.resolvedPath
+                if not filename:
+                    root = stage.GetRootLayer().realPath
+                    filename = os.path.join(os.path.dirname(root), value.path) if root else value.path
+                if not os.path.isfile(filename):
+                    raise ValueError(f'{path}: cannot fingerprint referenced asset {filename}')
+                file_hash(filename)
+        for rel in sorted(item.GetRelationships(), key=lambda r: r.GetName()):
+            feed(rel.GetName())
+            targets = sorted(str(target) for target in rel.GetTargets())
+            for target in targets:
+                feed(target)
+                visit(target.split('.')[0])
+        for child in sorted(item.GetChildren(), key=lambda c: str(c.GetPath())):
+            if not _custom(child, 'preview', False):
+                visit(child.GetPath())
+    visit(_relationship_target(prim, 'velocityInput'))
+    collision_path = _relationship_target(prim, 'collisionInput', required=False)
+    if collision_path:
+        visit(collision_path)
+    return digest.hexdigest()
+
+
+@contextmanager
+def _advection_cache_lock(directory):
+    # Workers rendering a sequence may overlap; serialize readers/writers for
+    # the same simulation so a checkpoint is never observed half-written.
+    import fcntl
+    os.makedirs(directory, exist_ok=True)
+    with open(os.path.join(directory, '.lock'), 'a+b') as lock:
+        fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_UN)
+
+
+def _advection_step_paths(directory, step):
+    prefix = os.path.join(directory, f'step_{step:08d}')
+    return prefix + '.vdb', prefix + '.velocity', prefix + '.complete'
+
+
+def _advection_read_step(directory, step):
+    mapfile, velocityfile, marker = _advection_step_paths(directory, step)
+    if not all(os.path.isfile(p) for p in (mapfile, velocityfile, marker)):
+        return None
+    try:
+        with open(marker, 'r', encoding='utf-8') as f:
+            metadata = json.load(f)
+        for name, filename in (('map', mapfile), ('velocity', velocityfile)):
+            h = hashlib.sha256()
+            with open(filename, 'rb') as f:
+                for chunk in iter(lambda: f.read(1024 * 1024), b''):
+                    h.update(chunk)
+            if h.hexdigest() != metadata[name]:
+                return None
+        return mapfile, velocityfile
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def _advection_save_step(directory, step, grid, velocity, lower, dims, voxel):
+    mapfile, velocityfile, marker = _advection_step_paths(directory, step)
+    suffix = '.tmp-' + uuid.uuid4().hex
+    temp_map, temp_velocity, temp_marker = (p + suffix for p in (mapfile, velocityfile, marker))
+    try:
+        fx.save_advection_map_grid(grid, temp_map)
+        fx.save_advection_velocity(velocity, lower, *dims, voxel, temp_velocity)
+        hashes = {}
+        for name, filename in (('map', temp_map), ('velocity', temp_velocity)):
+            h = hashlib.sha256()
+            with open(filename, 'rb') as f:
+                for chunk in iter(lambda: f.read(1024 * 1024), b''):
+                    h.update(chunk)
+            hashes[name] = h.hexdigest()
+        with open(temp_marker, 'w', encoding='utf-8') as f:
+            json.dump(hashes, f)
+        # A stale marker must never describe a new pair of files.
+        if os.path.exists(marker):
+            os.unlink(marker)
+        os.replace(temp_map, mapfile)
+        os.replace(temp_velocity, velocityfile)
+        os.replace(temp_marker, marker)
+    finally:
+        for filename in (temp_map, temp_velocity, temp_marker):
+            if os.path.exists(filename):
+                os.unlink(filename)
+
+
 def _run_advection(stage, prim, source, collider, settings, scale, preview):
     path = str(prim.GetPath())
     lo = _vec(_custom(prim, 'advectionBoundsMin', (-2, -2, -2)), scale)
@@ -1073,21 +1212,68 @@ def _run_advection(stage, prim, source, collider, settings, scale, preview):
         raise ValueError(f'{path}: unsupported collision boundary {boundary!r}')
     collision = collider.field if collider is not None else None
     lower, upper = _fxvec(lo), _fxvec(hi)
-    with _timed(f'Project initial velocity {path}'):
-        velocity = fx.project_advection_velocity(_initial_advection_velocity(stage, prim, scale), lower, *dims,
-                                                  voxel, collision, iterations, modes[boundary])
     field = fx.clip_advection_field(source.field, collision, lower, upper, source.is_density)
     color = source.color_field
     count = max(0, frame - start) * substeps
-    for step in range(count):
-        with _timed(f'Advection {path} step {step + 1}/{count}'):
-            cm = fx.make_stamped_advection_map(velocity, dt, igs_steps, lower, upper, cm_voxel)
-            field = fx.clip_advection_field(fx.make_warp_field(field, cm), collision, lower, upper, source.is_density)
-            if color is not None and not source.color_is_uniform:
-                color = fx.make_warp_field(color, cm)
+    def apply_map(cm):
+        nonlocal field, color
+        field = fx.clip_advection_field(fx.make_warp_field(field, cm), collision, lower, upper, source.is_density)
+        if color is not None and not source.color_is_uniform:
+            color = fx.make_warp_field(color, cm)
+
+    def simulate(directory=None):
+        cached = 0
+        velocity = None
+        if directory:
+            # Rebuild the field from the exact stored map chain. The final
+            # velocity checkpoint alone is sufficient to resume simulation.
+            for step in range(1, count + 1):
+                files = _advection_read_step(directory, step)
+                if files is None:
+                    break
+                mapfile, velocityfile = files
+                cm = fx.advection_map_from_grid(fx.load_named_vector_grid(mapfile, 'advection_map'))
+                apply_map(cm)
+                cached = step
+            if cached:
+                velocity = fx.load_advection_velocity(lower, *dims, voxel, velocityfile)
+                _progress(f'Advection cache hit for {path}: reused {cached}/{count} steps')
+        if velocity is None:
+            with _timed(f'Project initial velocity {path}'):
+                velocity = fx.project_advection_velocity(_initial_advection_velocity(stage, prim, scale), lower, *dims,
+                                                          voxel, collision, iterations, modes[boundary])
+        for step in range(cached, count):
+          with _timed(f'Advection {path} step {step + 1}/{count}'):
+            if directory:
+                grid = fx.make_advection_map_grid(velocity, dt, igs_steps, lower, upper, cm_voxel)
+                cm = fx.advection_map_from_grid(grid)
+            else:
+                cm = fx.make_stamped_advection_map(velocity, dt, igs_steps, lower, upper, cm_voxel)
+            apply_map(cm)
             advected_velocity = fx.make_warp_field(velocity, cm)
             velocity = fx.project_advection_velocity(advected_velocity, lower, *dims, voxel,
                                                      collision, iterations, modes[boundary])
+            if directory:
+                _advection_save_step(directory, step + 1, grid, velocity, lower, dims, voxel)
+                # Continue with exactly the same reconstruction used on resume.
+                velocity = fx.load_advection_velocity(lower, *dims, voxel,
+                                                      _advection_step_paths(directory, step + 1)[1])
+
+    if bool(_custom(prim, 'advectionCacheEnabled', False)):
+        root = str(_custom(prim, 'advectionCacheDirectory', '')).strip()
+        if not root:
+            raise ValueError(f'{path}: Advection Cache Directory is required')
+        if '$' in root:
+            raise ValueError(f'{path}: Advection Cache Directory contains an unexpanded variable: {root}')
+        params = dict(lo=lo, hi=hi, dims=dims, voxel=voxel, cm_voxel=cm_voxel, start=start,
+                      dt=dt, igs_steps=igs_steps, iterations=iterations, boundary=boundary, scale=scale)
+        key = _advection_cache_key(stage, prim, params)
+        node_key = hashlib.sha256(path.encode('utf-8')).hexdigest()[:16]
+        directory = os.path.join(os.path.abspath(os.path.expanduser(root)), node_key, key)
+        with _advection_cache_lock(directory):
+            simulate(directory)
+    else:
+        simulate()
     return SceneObject(path, 'advect', field, source.color, source.rgb, bounds_min=lo, bounds_max=hi,
                        is_density=source.is_density, color_field=color, color_is_uniform=source.color_is_uniform,
                        density_voxel_size=source_voxel)

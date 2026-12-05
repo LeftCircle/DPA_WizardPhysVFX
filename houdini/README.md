@@ -648,6 +648,9 @@ simulation when it reads each exported USD scene.
    Collision uses the existing iterative FFT/solid constraint; both boundary
    modes are grid approximations and the result can retain residual divergence.
 5. Set the world-space simulation bounds to contain the source and its motion.
+   **Show Simulation Bounds** displays a cyan wireframe guide; it is excluded
+   from PhysVFX renders. Select an existing Advection node and use **Refresh
+   PhysVFX Parameters** to add this toggle after updating the tools.
    Density outside the bounds or inside the collider is clipped (not conserved).
    The FFT velocity domain is periodic, including at the top of a floor region.
    The CM voxel size defaults to the selected source's density voxel size: a
@@ -659,9 +662,31 @@ simulation when it reads each exported USD scene.
    is the initial state; Current Frame defaults to `$F`. The USD stage time
    codes per second determine the frame duration, modified by Simulation Time
    Scale and Substeps. Each exported frame stores its frame number and the
-   renderer replays every intermediate step from the start frame. Frame skipping,
-   rendering an isolated later USD, and rendering frames out of order do not
-   require a previous render or pre-existing cache.
+   renderer normally replays every intermediate step from the start frame. Frame
+   skipping, rendering an isolated later USD, and rendering frames out of order
+   do not require a previous render or pre-existing cache.
+
+To reuse simulation work between renders, refresh the parameters of an existing
+**PhysVFX Advection** node, then enable **Use Advection Cache** on its
+**Advection Cache** tab. The default directory is
+`$HIP/cache/physvfx_advection`; choose a persistent directory with enough space.
+Each completed substep stores its characteristic map and projected velocity.
+Rendering a later frame reloads the existing maps and continues from the last
+completed step. Density and nonuniform color are reapplied to the map chain,
+so no additional density-grid resampling is introduced by caching. A first
+render of a later frame still simulates all missing intermediate steps.
+
+The cache is separate from stamp caches. It creates a new cache namespace when
+velocity, collider, grid, timestep, solver settings, a referenced VDB's contents,
+or the renderer implementation change. It verifies completed files and
+recomputes damaged or interrupted steps. It uses a local filesystem lock; use a
+filesystem with working advisory locks if multiple render workers share it.
+The cache locking implementation currently requires a Unix-like platform.
+Analytic and USD-volume colliders are supported; stamped and mesh colliders
+currently require disabling this cache. The cache can consume substantial disk
+space, and evaluating density still traverses the accumulated map chain. Old
+cache directories are not removed automatically; delete them when no render is
+using them. Velocity checkpoint files are specific to the platform byte order.
 
 The source density, initial velocity, collider, and simulation parameters are
 initial conditions and should remain static across exported frames. This replay
@@ -671,9 +696,8 @@ freeze animated source data upstream. USD `field:density` and `field:velocity`
 VDB inputs must remain available to the renderer. Only density is loaded from a
 USD Volume (a separate USD color grid is not imported).
 
-This first implementation replays from the start for every USD frame instead of
-persisting simulation checkpoints. Long frame ranges can be expensive and
-repeated interpolation of the characteristic maps is approximate. In
+Long frame ranges can be expensive and repeated interpolation of the
+characteristic maps is approximate, with or without caching. In
 particular, the IGS method uses the existing rotation-only approximation, and
 clipping against a collision object can remove density. Increase substeps for
 fast motion, keep the bounds generous, and use coarser grid sizes for previews.

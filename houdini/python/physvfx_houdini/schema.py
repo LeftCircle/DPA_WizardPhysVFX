@@ -112,9 +112,16 @@ PARAMETERS = {
     )), ("Simulation Grid", (
         P('bounds_min', 'Simulation Bounds Minimum (World)', 'vector', (-2.0, -2.0, -2.0)),
         P('bounds_max', 'Simulation Bounds Maximum (World)', 'vector', (2.0, 2.0, 2.0)),
+        P('show_simulation_bounds', 'Show Simulation Bounds', 'toggle', True,
+          'Show a viewport guide for the world-space simulation bounds.'),
         P('velocity_voxel', 'Velocity Voxel Size', 'float', 0.1, 'World-space periodic FFT grid voxel size in stage units.'),
         P('override_cm_voxel', 'Override CM Voxel Size', 'toggle', False),
         P('cm_voxel', 'CM Voxel Size', 'float', 0.025, 'When override is off the selected density voxel size is used.'),
+    )), ("Advection Cache", (
+        P('use_advection_cache', 'Use Advection Cache', 'toggle', False,
+          'Save simulation steps and reuse them on later renders.'),
+        P('advection_cache_dir', 'Advection Cache Directory', 'string', '$HIP/cache/physvfx_advection',
+          'Persistent directory for characteristic maps and projected velocity checkpoints.'),
     ))),
     'point_noise': (("Point Noise", (
         P('path', 'Point Cloud Prim Path', 'string', '/World/points'),

@@ -148,6 +148,20 @@ class NodeConstructionTests(unittest.TestCase):
             self.assertEqual(node.parm('pv_start_frame').eval(), 1)
             self.assertFalse(node.parm('pv_override_cm_voxel').eval())
 
+    def test_refresh_adds_advection_bounds_toggle_without_changing_bounds(self):
+        hou = make_hou(); network = Network('lop')
+        with patch.dict(sys.modules, {'hou': hou}):
+            node = create_node('advection', network=network)
+            for folder in node.groups.folders:
+                folder.kwargs['parm_templates'] = tuple(p for p in folder.parmTemplates()
+                    if p.name() != 'pv_show_simulation_bounds')
+            node.values.pop('pv_show_simulation_bounds')
+            node.parmTuple('pv_bounds_min').set((600, 0, 360))
+            hou.selectedNodes = lambda: [node]
+            refresh_selected_nodes()
+            self.assertTrue(node.parm('pv_show_simulation_bounds').eval())
+            self.assertEqual(node.parmTuple('pv_bounds_min').eval(), (600, 0, 360))
+
     def test_refresh_adds_point_noise_seed_and_translation(self):
         hou = make_hou(); network = Network('lop')
         with patch.dict(sys.modules, {'hou': hou}):

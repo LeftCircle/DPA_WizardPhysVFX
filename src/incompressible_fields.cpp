@@ -1,6 +1,10 @@
 #include "incompressible_fields.h"
 #include "field_interface.h"
 
+#include <cstdint>
+#include <fstream>
+#include <string>
+
 // NOTE -> Wizard generated
 
 namespace lux{
@@ -111,6 +115,43 @@ void project_incompressible(
 
 
 
+namespace {
+vspv periodic_velocity(std::shared_ptr<std::vector<Vec3>> samples, const Vector& origin,
+                       int nx, int ny, int nz, double voxel_size) {
+    const auto index = [ny, nz](int i, int j, int k) -> std::size_t {
+        return (static_cast<std::size_t>(i) * static_cast<std::size_t>(ny) + static_cast<std::size_t>(j)) * static_cast<std::size_t>(nz) + static_cast<std::size_t>(k);
+    };
+    auto eval = [samples, origin, nx, ny, nz, voxel_size, index](const Vector& p) {
+        // Wrap before interpolation, including the upper neighbor at each seam.
+        auto coord = [](double x, int n, int& lo, int& hi, double& f) {
+            double r = std::fmod(x, static_cast<double>(n));
+            if (r < 0) r += n;
+            // Guard against a rounded r == n.
+            if (r >= n) r = 0;
+            lo = static_cast<int>(std::floor(r));
+            hi = (lo + 1) % n;
+            f = r - lo;
+        };
+        int x0, x1, y0, y1, z0, z1;
+        double fx, fy, fz;
+        coord((p.x() - origin.x()) / voxel_size, nx, x0, x1, fx);
+        coord((p.y() - origin.y()) / voxel_size, ny, y0, y1, fy);
+        coord((p.z() - origin.z()) / voxel_size, nz, z0, z1, fz);
+        Vector result(0, 0, 0);
+        for (int a = 0; a < 2; ++a) for (int b = 0; b < 2; ++b) for (int c = 0; c < 2; ++c) {
+            const auto& v = (*samples)[index(a ? x1 : x0, b ? y1 : y0, c ? z1 : z0)];
+            const double w = (a ? fx : 1-fx) * (b ? fy : 1-fy) * (c ? fz : 1-fz);
+            result += w * Vector(v.x, v.y, v.z);
+        }
+        return result;
+    };
+    auto result = funcfield<Vector>(std::move(eval));
+    // The grid's reconstructed field uses a centered numerical gradient.
+    result->setFDStep(voxel_size);
+    return result;
+}
+}
+
 vspv sample_project_and_wrap(const vspv& field, const Vector& origin,
                              int nx, int ny, int nz, double voxel_size,
                              const vspf& collision, int boundary_iterations,
@@ -196,34 +237,50 @@ vspv sample_project_and_wrap(const vspv& field, const Vector& origin,
         }
     }
 
-    auto eval = [samples, origin, nx, ny, nz, voxel_size, index](const Vector& p) {
-        // Wrap before interpolation, including the upper neighbor at each seam.
-        auto coord = [](double x, int n, int& lo, int& hi, double& f) {
-            double r = std::fmod(x, static_cast<double>(n));
-            if (r < 0) r += n;
-            // Guard against a rounded r == n.
-            if (r >= n) r = 0;
-            lo = static_cast<int>(std::floor(r));
-            hi = (lo + 1) % n;
-            f = r - lo;
-        };
-        int x0, x1, y0, y1, z0, z1;
-        double fx, fy, fz;
-        coord((p.x() - origin.x()) / voxel_size, nx, x0, x1, fx);
-        coord((p.y() - origin.y()) / voxel_size, ny, y0, y1, fy);
-        coord((p.z() - origin.z()) / voxel_size, nz, z0, z1, fz);
-        Vector result(0, 0, 0);
-        for (int a = 0; a < 2; ++a) for (int b = 0; b < 2; ++b) for (int c = 0; c < 2; ++c) {
-            const auto& v = (*samples)[index(a ? x1 : x0, b ? y1 : y0, c ? z1 : z0)];
-            const double w = (a ? fx : 1-fx) * (b ? fy : 1-fy) * (c ? fz : 1-fz);
-            result += w * Vector(v.x, v.y, v.z);
-        }
-        return result;
-    };
-    auto result = funcfield<Vector>(std::move(eval));
-    // The grid's reconstructed field uses a centered numerical gradient.
-    result->setFDStep(voxel_size);
-    return result;
+    return periodic_velocity(samples, origin, nx, ny, nz, voxel_size);
+}
+
+
+void save_advection_velocity(const vspv& velocity, const Vector& origin, int nx, int ny,
+                             int nz, double voxel_size, const std::string& filename) {
+    if (!velocity || nx <= 0 || ny <= 0 || nz <= 0 || !std::isfinite(voxel_size) || voxel_size <= 0)
+        throw std::invalid_argument("invalid advection velocity checkpoint settings");
+    std::ofstream out(filename, std::ios::binary | std::ios::trunc);
+    if (!out) throw std::runtime_error("cannot create advection velocity checkpoint: " + filename);
+    const char magic[8] = {'P','V','F','X','V','E','L','1'};
+    out.write(magic, sizeof(magic));
+    for (int i = 0; i < nx; ++i) for (int j = 0; j < ny; ++j) for (int k = 0; k < nz; ++k) {
+        const Vector v = velocity->eval(origin + Vector(i * voxel_size, j * voxel_size, k * voxel_size));
+        const double values[3] = {v.x(), v.y(), v.z()};
+        out.write(reinterpret_cast<const char*>(values), sizeof(values));
+    }
+    out.close();
+    if (!out) throw std::runtime_error("failed to write advection velocity checkpoint: " + filename);
+}
+
+vspv load_advection_velocity(const Vector& origin, int nx, int ny, int nz,
+                             double voxel_size, const std::string& filename) {
+    if (nx <= 0 || ny <= 0 || nz <= 0 || !std::isfinite(voxel_size) || voxel_size <= 0)
+        throw std::invalid_argument("invalid advection velocity checkpoint settings");
+    const std::size_t x = static_cast<std::size_t>(nx), y = static_cast<std::size_t>(ny), z = static_cast<std::size_t>(nz);
+    const auto max = std::numeric_limits<std::size_t>::max();
+    if (x > max / y || x * y > max / z || x * y * z > max / sizeof(Vec3))
+        throw std::overflow_error("advection velocity checkpoint is too large");
+    std::ifstream in(filename, std::ios::binary);
+    char magic[8];
+    if (!in.read(magic, sizeof(magic)) || std::string(magic, sizeof(magic)) != "PVFXVEL1")
+        throw std::runtime_error("invalid advection velocity checkpoint: " + filename);
+    auto values = std::make_shared<std::vector<Vec3>>(x * y * z);
+    for (auto& v : *values) {
+        double xyz[3];
+        if (!in.read(reinterpret_cast<char*>(xyz), sizeof(xyz)) ||
+            !std::isfinite(xyz[0]) || !std::isfinite(xyz[1]) || !std::isfinite(xyz[2]))
+            throw std::runtime_error("truncated or invalid advection velocity checkpoint: " + filename);
+        v = {xyz[0], xyz[1], xyz[2]};
+    }
+    if (in.peek() != std::char_traits<char>::eof())
+        throw std::runtime_error("unexpected data in advection velocity checkpoint: " + filename);
+    return periodic_velocity(values, origin, nx, ny, nz, voxel_size);
 }
 
 } // end namespace lux

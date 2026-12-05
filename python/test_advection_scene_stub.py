@@ -1,5 +1,8 @@
 """Advection replay, frame and scene-graph contracts without Houdini or OpenUSD."""
 import unittest
+import tempfile
+import json
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
 from test_usd_sphere_stub import fixture, Prim
@@ -76,6 +79,35 @@ class AdvectionSceneTests(unittest.TestCase):
         self.prim.values['pbvfx:advectionBoundsMax'] = (-3, 2, 2)
         with self.assertRaises(ValueError):
             self.module._run_advection(self.stage, self.prim, self.source, collider, self.settings, 1.0, None)
+
+    def test_cache_reuses_steps_resumes_and_recovers_from_corruption(self):
+        fx = self.module.fx
+        def make_grid(*args):
+            return list(fx.make_stamped_advection_map(*args))
+        fx.make_advection_map_grid = make_grid
+        fx.advection_map_from_grid = lambda grid: tuple(grid)
+        def save_json(value, filename):
+            Path(filename).write_text(json.dumps(value))
+        fx.save_advection_map_grid = save_json
+        fx.load_named_vector_grid = lambda filename, name: json.loads(Path(filename).read_text())
+        fx.save_advection_velocity = lambda value, origin, nx, ny, nz, vs, filename: save_json(value, filename)
+        fx.load_advection_velocity = lambda origin, nx, ny, nz, vs, filename: json.loads(Path(filename).read_text())
+        with tempfile.TemporaryDirectory() as tmp, patch.object(self.module, '_advection_cache_key', return_value='test'):
+            self.prim.values.update({'pbvfx:advectionCacheEnabled': True, 'pbvfx:advectionCacheDirectory': tmp})
+            initial = self.module._run_advection(self.stage, self.prim, self.source, None, self.settings, 1.0, None)
+            self.assertEqual((len(self.projects), len(self.maps)), (3, 2))
+            repeated = self.module._run_advection(self.stage, self.prim, self.source, None, self.settings, 1.0, None)
+            self.assertEqual((len(self.projects), len(self.maps)), (3, 2))
+            self.assertEqual(initial.field, repeated.field)
+            self.assertEqual(initial.color_field, repeated.color_field)
+            self.prim.values['pbvfx:advectionFrame'] = 4
+            self.module._run_advection(self.stage, self.prim, self.source, None, self.settings, 1.0, None)
+            self.assertEqual((len(self.projects), len(self.maps)), (4, 3))
+            step2 = next(Path(tmp).rglob('step_00000002.vdb'))
+            step2.write_bytes(b'corrupt')
+            self.module._run_advection(self.stage, self.prim, self.source, None, self.settings, 1.0, None)
+            self.assertEqual((len(self.projects), len(self.maps)), (6, 5))
+            self.assertIsNotNone(self.module._advection_read_step(str(step2.parent), 2))
 
     def test_scene_consumes_source_and_optional_collider(self):
         prims = [self.input, self.velocity,

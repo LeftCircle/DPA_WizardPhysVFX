@@ -12,6 +12,7 @@ NOTE - FFTW implementation is wizard generated
 #include <limits>
 #include <memory>
 #include <stdexcept>
+#include <string>
 #include <vector>
 
 
@@ -107,5 +108,11 @@ vspv sample_project_and_wrap(const vspv& field, const Vector& origin,
                              int nx, int ny, int nz, double voxel_size,
                              const vspf& collision = {}, int boundary_iterations = 10,
                              CollisionBoundaryMode boundary_mode = CollisionBoundaryMode::NoSlip);
+
+// Store and restore a projected periodic velocity on its original grid.
+void save_advection_velocity(const vspv& velocity, const Vector& origin, int nx, int ny,
+                             int nz, double voxel_size, const std::string& filename);
+vspv load_advection_velocity(const Vector& origin, int nx, int ny, int nz,
+                             double voxel_size, const std::string& filename);
 
 } // end namespace lux

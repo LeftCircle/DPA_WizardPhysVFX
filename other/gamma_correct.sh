@@ -24,4 +24,4 @@ ffmpeg -framerate 24 \
     -i "${prefix}_gamma_corrected.%04d.exr" \
     -vf "vflip,format=yuv420p" \
     -c:v mpeg4 -q:v 2 \
-    "${prefix}_gamma_corrected.mov"
+    "${prefix}_gamma_corrected2.mov"

@@ -6,6 +6,26 @@ import physics_vfx as fx
 
 
 class AdvectionBindingTests(unittest.TestCase):
+    def test_checkpoint_restores_periodic_velocity_and_map(self):
+        origin = fx.Vector(-1, -1, -1)
+        hi = fx.Vector(1, 1, 1)
+        velocity = fx.make_advection_velocity(fx.FSVals(0.5, 3, fx.Vector(0, 0, 0), 1, 2), fx.Vector(0, -2, 0), 0.3)
+        projected = fx.project_advection_velocity(velocity, origin, 8, 8, 8, 0.25)
+        grid = fx.make_advection_map_grid(projected, 0.1, 3, origin, hi, 0.25)
+        original_map = fx.advection_map_from_grid(grid)
+        with tempfile.TemporaryDirectory() as tmp:
+            vel_file, map_file = str(Path(tmp) / 'velocity.bin'), str(Path(tmp) / 'map.vdb')
+            fx.save_advection_velocity(projected, origin, 8, 8, 8, 0.25, vel_file)
+            fx.save_advection_map_grid(grid, map_file)
+            restored = fx.load_advection_velocity(origin, 8, 8, 8, 0.25, vel_file)
+            restored_map = fx.advection_map_from_grid(fx.load_named_vector_grid(map_file, 'advection_map'))
+            for p in (fx.Vector(0.13, 0.21, -0.17), fx.Vector(1.13, -1.2, 2.8)):
+                a, b = projected.eval(p), restored.eval(p)
+                c, d = original_map.eval(p), restored_map.eval(p)
+                for name in ('x', 'y', 'z'):
+                    self.assertAlmostEqual(getattr(a, name), getattr(b, name), places=6)
+                    self.assertAlmostEqual(getattr(c, name), getattr(d, name), places=6)
+
     def test_two_steps_keep_density_and_velocity_history(self):
         origin = fx.Vector(-2, -2, -2)
         lo, hi = origin, fx.Vector(2, 2, 2)

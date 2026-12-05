@@ -22,6 +22,44 @@ except ImportError:
 
 @unittest.skipUnless(HAS_USD, 'requires OpenUSD Python bindings')
 class RealUSDTests(unittest.TestCase):
+    def test_advection_world_bounds_guide_tracks_edits_and_ignores_parent_transform(self):
+        stage = Usd.Stage.CreateInMemory()
+        UsdGeom.Mesh.Define(stage, '/World/Source')
+        author(stage, 'velocity', defaults('velocity'))
+        v = defaults('advection')
+        v.update(density_path='/World/Source', bounds_min=(600, 0, 360),
+                 bounds_max=(660, 50, 420))
+        prim = author(stage, 'advection', v)
+        guide = stage.GetPrimAtPath('/World/Advection/__physvfx_advection_bounds')
+        self.assertTrue(guide.GetAttribute('pbvfx:preview').Get())
+        self.assertEqual(guide.GetAttribute('visibility').Get(), UsdGeom.Tokens.inherited)
+        self.assertEqual(len(guide.GetAttribute('points').Get()), 24)
+        self.assertTrue(UsdGeom.Xformable(guide).GetResetXformStack())
+        UsdGeom.XformCommonAPI(prim).SetTranslate(Gf.Vec3d(100, 20, -30))
+        transform = UsdGeom.XformCache().GetLocalToWorldTransform(guide)
+        points = [transform.Transform(Gf.Vec3d(*p)) for p in guide.GetAttribute('points').Get()]
+        self.assertEqual(tuple(min(p[i] for p in points) for i in range(3)), (600, 0, 360))
+        self.assertEqual(tuple(max(p[i] for p in points) for i in range(3)), (660, 50, 420))
+        v['bounds_max'] = (670, 60, 430)
+        author(stage, 'advection', v)
+        points = guide.GetAttribute('points').Get()
+        self.assertEqual(tuple(max(p[i] for p in points) for i in range(3)), (670, 60, 430))
+        v['show_simulation_bounds'] = False
+        author(stage, 'advection', v)
+        self.assertEqual(guide.GetAttribute('visibility').Get(), UsdGeom.Tokens.invisible)
+        v['show_simulation_bounds'] = True
+        author(stage, 'advection', v)
+        self.assertEqual(guide.GetAttribute('visibility').Get(), UsdGeom.Tokens.inherited)
+
+    def test_advection_does_not_replace_an_existing_guide_path(self):
+        stage = Usd.Stage.CreateInMemory()
+        UsdGeom.Mesh.Define(stage, '/World/Source')
+        author(stage, 'velocity', defaults('velocity'))
+        stage.DefinePrim('/World/Advection/__physvfx_advection_bounds', 'Mesh')
+        v = defaults('advection'); v['density_path'] = '/World/Source'
+        with self.assertRaisesRegex(AuthoringError, 'reserved preview path'):
+            author(stage, 'advection', v)
+
     def test_wisp_spline_usd_arrays_and_viewport_guide(self):
         from physvfx_houdini.spline_channels import default_guides
         stage = Usd.Stage.CreateInMemory()

@@ -492,6 +492,12 @@ def author_advection(stage, v):
     prim.CreateRelationship('pbvfx:collisionInput', custom=True).SetTargets([collision_path] if collision_path else [])
     _attr(prim, 'advectionRenderCollider', 'Bool', bool(v['render_collider']))
     _attr(prim, 'advectionBoundary', 'Token', boundary)
+    cache_enabled = bool(v.get('use_advection_cache', False))
+    cache_dir = str(v.get('advection_cache_dir', '')).strip()
+    if cache_enabled and not cache_dir:
+        raise AuthoringError('Advection Cache Directory is required when caching is enabled')
+    _attr(prim, 'advectionCacheEnabled', 'Bool', cache_enabled)
+    _attr(prim, 'advectionCacheDirectory', 'String', cache_dir)
     for name, val in (('advectionIterations', v['boundary_iterations']), ('advectionStartFrame', v['start_frame']),
                       ('advectionFrame', v['current_frame']), ('advectionSubsteps', v['substeps']),
                       ('advectionIGSSteps', v['igs_steps'])):
@@ -501,6 +507,11 @@ def author_advection(stage, v):
         _float(prim, name, val)
     _float3(prim, 'advectionBoundsMin', lo, point=True)
     _float3(prim, 'advectionBoundsMax', hi, point=True)
+    from .preview import author_advection_bounds_preview
+    try:
+        author_advection_bounds_preview(stage, prim, lo, hi, v.get('show_simulation_bounds', True))
+    except ValueError as exc:
+        raise AuthoringError(str(exc)) from exc
     return prim
 
 

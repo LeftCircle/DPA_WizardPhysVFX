@@ -192,6 +192,12 @@ PYBIND11_MODULE(physics_vfx, module)
         py::arg("voxel_size"), py::arg("collision") = vspf{}, py::arg("boundary_iterations") = 10,
         py::arg("boundary_mode") = CollisionBoundaryMode::NoSlip,
         py::call_guard<py::gil_scoped_release>());
+    module.def("save_advection_velocity", &save_advection_velocity,
+        py::arg("field"), py::arg("origin"), py::arg("nx"), py::arg("ny"), py::arg("nz"),
+        py::arg("voxel_size"), py::arg("filename"), py::call_guard<py::gil_scoped_release>());
+    module.def("load_advection_velocity", &load_advection_velocity,
+        py::arg("origin"), py::arg("nx"), py::arg("ny"), py::arg("nz"),
+        py::arg("voxel_size"), py::arg("filename"), py::call_guard<py::gil_scoped_release>());
     module.def("make_stamped_advection_map", [](const vspv& velocity, float dt, int steps,
             const Vector& bounds_min, const Vector& bounds_max, float voxel_size) {
         if (!velocity || !std::isfinite(voxel_size) || voxel_size <= 0)
@@ -203,6 +209,27 @@ PYBIND11_MODULE(physics_vfx, module)
         return make_grid_field_map(stamp_map_to_grid(cm, bounds, voxel_size));
     }, py::arg("velocity"), py::arg("dt"), py::arg("steps"), py::arg("bounds_min"),
        py::arg("bounds_max"), py::arg("voxel_size"), py::call_guard<py::gil_scoped_release>());
+    module.def("make_advection_map_grid", [](const vspv& velocity, float dt, int steps,
+            const Vector& bounds_min, const Vector& bounds_max, float voxel_size) {
+        if (!velocity || !std::isfinite(voxel_size) || voxel_size <= 0)
+            throw std::invalid_argument("velocity and a positive finite CM voxel size are required");
+        openvdb::initialize();
+        const auto cm = gradient_stretch(velocity, dt, steps);
+        const Vector pad(2*voxel_size, 2*voxel_size, 2*voxel_size);
+        const auto bounds = world_space_to_bounds(bounds_min - pad, bounds_max + pad, voxel_size);
+        return VectorGridHandle{stamp_map_to_grid(cm, bounds, voxel_size)};
+    }, py::arg("velocity"), py::arg("dt"), py::arg("steps"), py::arg("bounds_min"),
+       py::arg("bounds_max"), py::arg("voxel_size"), py::call_guard<py::gil_scoped_release>());
+    module.def("advection_map_from_grid", [](const VectorGridHandle& grid) {
+        return make_grid_field_map(grid.grid);
+    });
+    module.def("save_advection_map_grid", [](const VectorGridHandle& grid, const std::string& filename) {
+        grid.grid->setName("advection_map");
+        openvdb::io::File file(filename);
+        openvdb::GridPtrVec grids{grid.grid};
+        file.write(grids);
+        file.close();
+    }, py::arg("grid"), py::arg("filename"), py::call_guard<py::gil_scoped_release>());
     module.def("exclude_collision_from_density", &exclude_collision_from_density,
         py::arg("density"), py::arg("collision"));
     module.def("clip_advection_field", [](const vspf& field, const vspf& collision,

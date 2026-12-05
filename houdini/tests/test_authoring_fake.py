@@ -67,6 +67,9 @@ class BasisCurves(Schema):
     type_name = 'BasisCurves'
     def SetWidthsInterpolation(self, value): pass
 class Imageable(Schema): pass
+class Xformable(Schema):
+    def SetResetXformStack(self, value):
+        self.prim.CreateAttribute('resetXformStack', 'native').Set(value)
 class Matrix:
     def GetDeterminant(self): return 1.0
     def GetInverse(self): return self
@@ -93,7 +96,7 @@ def fake_pxr():
     pxr.Gf = types.SimpleNamespace(Vec3f=lambda *x: tuple(x), Vec3d=lambda *x: tuple(x), Vec2f=lambda *x: tuple(x), Vec2i=lambda *x: tuple(x))
     pxr.Usd = types.SimpleNamespace(TimeCode=types.SimpleNamespace(Default=lambda: None))
     pxr.UsdGeom = types.SimpleNamespace(Sphere=Sphere, Mesh=Mesh, Points=Points, Gprim=Gprim, Camera=Camera,
-                                       BasisCurves=BasisCurves, Imageable=Imageable, XformCache=XformCache,
+                                       BasisCurves=BasisCurves, Imageable=Imageable, Xformable=Xformable, XformCache=XformCache,
                                        PrimvarsAPI=PrimvarsAPI,
                                        Tokens=types.SimpleNamespace(constant='constant', perspective='perspective',
                                                                     linear='linear', inherited='inherited', invisible='invisible'))
@@ -122,12 +125,20 @@ class AuthoringContractTests(unittest.TestCase):
         self.assertEqual(prim.attrs['pbvfx:advectionFrame'].Get(), 8)
         self.assertEqual(prim.attrs['pbvfx:advectionCMVoxel'].Get(), 0)
         self.assertEqual(prim.attrs['pbvfx:advectionBoundary'].Get(), 'no_slip')
+        self.assertFalse(prim.attrs['pbvfx:advectionCacheEnabled'].Get())
         self.assertEqual(prim.rels['pbvfx:inputs'].GetTargets(), ['/World/Input'])
         self.assertEqual(prim.rels['pbvfx:velocityInput'].GetTargets(), ['/World/Velocity'])
         self.assertEqual(prim.rels['pbvfx:collisionInput'].GetTargets(), ['/World/Collider'])
         v['override_cm_voxel'], v['cm_voxel'] = True, 0.2
         author(self.stage, 'advection', v)
         self.assertEqual(prim.attrs['pbvfx:advectionCMVoxel'].Get(), 0.2)
+        v.update(use_advection_cache=True, advection_cache_dir='/tmp/advection-test')
+        author(self.stage, 'advection', v)
+        self.assertTrue(prim.attrs['pbvfx:advectionCacheEnabled'].Get())
+        self.assertEqual(prim.attrs['pbvfx:advectionCacheDirectory'].Get(), '/tmp/advection-test')
+        v['advection_cache_dir'] = ''
+        with self.assertRaises(AuthoringError): author(self.stage, 'advection', v)
+        v['advection_cache_dir'] = '/tmp/advection-test'
         v['collision_path'] = '/World/Input'
         with self.assertRaises(AuthoringError): author(self.stage, 'advection', v)
 

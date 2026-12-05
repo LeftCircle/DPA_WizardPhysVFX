@@ -14,6 +14,22 @@ import xml.etree.ElementTree as ET
 from physvfx_houdini.nodes import cook, create_node, read_values, refresh_selected_nodes, save_shadow_cache, render_and_view, activate_sphere_radius_override, set_continuous_preview, _resolve_renderer_python, _monitor_render_worker, _renderer_environment, _cancel_previous_render, _render_jobs
 from test_authoring_fake import Stage, fake_pxr
 from physvfx_houdini.schema import defaults
+from physvfx_houdini.nodes import _level_set_args
+
+
+class LevelSetArgumentTests(unittest.TestCase):
+    def test_enable_disable_dilation_and_validate_voxel_size(self):
+        values = defaults('render_view')
+        self.assertEqual(_level_set_args(values), [])
+        values.update(level_set_acceleration=True, level_set_voxel_size=0.3)
+        self.assertEqual(_level_set_args(values), ['--level-set-acceleration', '--level-set-voxel-size', '0.3',
+                                                   '--dilate-acceleration-density'])
+        values['dilate_acceleration_density'] = False
+        self.assertEqual(_level_set_args(values), ['--level-set-acceleration', '--level-set-voxel-size', '0.3'])
+        for invalid in (0, -1, float('nan'), float('inf')):
+            values['level_set_voxel_size'] = invalid
+            with self.assertRaises(ValueError):
+                _level_set_args(values)
 
 
 class Template:
@@ -139,6 +155,28 @@ def make_hou():
 
 
 class NodeConstructionTests(unittest.TestCase):
+    def test_force_node_and_advection_auto_connect(self):
+        hou = make_hou(); network = Network('lop')
+        with patch.dict(sys.modules, {'hou': hou}):
+            source = create_node('force', network=network)
+            source.parm('pv_path').set('/World/Wind')
+            adv = create_node('advection', network=network, source=source)
+            self.assertEqual(adv.parm('pv_force_path').evalAsString(), '/World/Wind')
+            self.assertEqual(source.userData('physvfx_node_kind'), 'force')
+
+    def test_refresh_adds_optional_force_path(self):
+        hou = make_hou(); network = Network('lop')
+        with patch.dict(sys.modules, {'hou': hou}):
+            node = create_node('advection', network=network)
+            for folder in node.groups.folders:
+                folder.kwargs['parm_templates'] = tuple(p for p in folder.parmTemplates() if p.name() != 'pv_force_path')
+            node.values.pop('pv_force_path')
+            node.parm('pv_density_path').set('/World/Input')
+            hou.selectedNodes = lambda: [node]
+            refresh_selected_nodes()
+            self.assertEqual(node.parm('pv_force_path').evalAsString(), '')
+            self.assertEqual(node.parm('pv_density_path').evalAsString(), '/World/Input')
+
     def test_advection_frame_parameter_is_time_dependent(self):
         hou = make_hou(); network = Network('lop')
         with patch.dict(sys.modules, {'hou': hou}):
@@ -657,7 +695,8 @@ class NodeConstructionTests(unittest.TestCase):
         refs = {node.attrib['name'] for node in root.findall('./toolshelf/memberTool')}
         tools = {node.attrib['name'] for node in root.findall('./tool')}
         self.assertEqual(refs, tools)
-        self.assertEqual(len(tools), 13)
+        self.assertEqual(len(tools), 14)
+        self.assertIn('physvfx_force', tools)
         for script in root.findall('./tool/script'):
             self.assertTrue('physvfx_houdini.create_node(' in script.text or
                             'physvfx_houdini.refresh_selected_nodes()' in script.text)

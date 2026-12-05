@@ -19,6 +19,9 @@ using coordbbox = openvdb::CoordBBox;
 openvdb::CoordBBox world_space_to_bounds(const Vector& llc, const Vector& urc, const openvdb::FloatGrid::Ptr grid);
 openvdb::CoordBBox world_space_to_bounds(const Vector& llc, const Vector& urc, float voxel_size);
 openvdb::FloatGrid::Ptr create_float_grid(float voxel_size, float default_val = 0.0f);
+// Create a separate level set for ray acceleration from negative density.
+openvdb::FloatGrid::Ptr make_density_acceleration_levelset(
+    const vspf& density, const Vector& lo, const Vector& hi, float voxel_size, bool dilate);
 openvdb::Vec3SGrid::Ptr create_color_grid(float voxel_size, openvdb::Vec3s def_val = openvdb::Vec3s(0, 0, 0));
 
 openvdb::FloatGrid::Ptr obj_mesh_to_level_set_f(const std::string& obj_path, float voxel_size, float half_width, bool recenter = true);

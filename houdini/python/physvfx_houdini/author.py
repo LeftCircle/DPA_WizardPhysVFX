@@ -222,7 +222,7 @@ def author_field(stage, v):
         raise AuthoringError(f'{path}: select an existing USD Mesh')
     prim = _existing_or_create(stage, path, bool(v['create']),
                                'Sphere' if kind == 'isf_sphere' else 'Xform')
-    if _tag(prim, 'operation') is not None or _tag(prim, 'velocityKind') is not None:
+    if _tag(prim, 'operation') is not None or _tag(prim, 'velocityKind') is not None or _tag(prim, 'forceKind') is not None:
         raise AuthoringError(f'{path}: operation and velocity prims cannot also be field prims')
     old_isf, old_type = _tag(prim, 'isf_type'), _tag(prim, 'field_type')
     if kind == 'mesh':
@@ -308,7 +308,7 @@ def author_wisp_spline(stage, v):
     except (KeyError, ValueError, TypeError) as exc:
         raise AuthoringError(str(exc)) from exc
     prim = _existing_or_create(stage, path, True, 'Xform')
-    if prim.IsA(UsdGeom.Gprim) or _tag(prim, 'isf_type') is not None or _tag(prim, 'operation') is not None:
+    if prim.IsA(UsdGeom.Gprim) or _tag(prim, 'isf_type') is not None or _tag(prim, 'operation') is not None or _tag(prim, 'forceKind') is not None:
         raise AuthoringError(f'{path}: choose a separate Xform for the wisp spline')
     old_type = _tag(prim, 'field_type')
     if old_type is not None and old_type != 'wisp_spline':
@@ -379,7 +379,7 @@ def author_operation(stage, v):
                     _positive(v.get(key, default), key)
     prim = _existing_or_create(stage, path, True, 'Xform')
     if (prim.IsA(UsdGeom.Gprim) or _tag(prim, 'field_type') is not None or
-            _tag(prim, 'isf_type') is not None or _tag(prim, 'velocityKind') is not None):
+            _tag(prim, 'isf_type') is not None or _tag(prim, 'velocityKind') is not None or _tag(prim, 'forceKind') is not None):
         raise AuthoringError(f'{path}: choose a separate Xform for the operation')
     _attr(prim, 'operation', 'Token', name)
     prim.CreateRelationship('pbvfx:inputs', custom=True).SetTargets(targets)
@@ -438,7 +438,7 @@ def author_velocity(stage, v):
     jump = _positive(v['frequency_jump'], 'Frequency jump')
     prim = _existing_or_create(stage, path, True, 'Xform')
     if (prim.IsA(UsdGeom.Gprim) or _tag(prim, 'field_type') is not None or
-            _tag(prim, 'isf_type') is not None or _tag(prim, 'operation') is not None):
+            _tag(prim, 'isf_type') is not None or _tag(prim, 'operation') is not None or _tag(prim, 'forceKind') is not None):
         raise AuthoringError(f'{path}: choose a separate Xform for the velocity field')
     _attr(prim, 'velocityKind', 'Token', kind)
     prim.CreateRelationship('pbvfx:velocityVolume', custom=True).SetTargets([volume_path] if volume_path else [])
@@ -451,6 +451,36 @@ def author_velocity(stage, v):
     return prim
 
 
+def author_force(stage, v):
+    _, _, UsdGeom, _, _ = _pxr()
+    path = _path(v['path'], 'Force path')
+    kind = str(v['force_type'])
+    if kind not in ('constant', 'perlin'):
+        raise AuthoringError('Unsupported force type')
+    acceleration = _vec(v['acceleration'], 3, 'Constant acceleration')
+    translation = _vec(v['translation'], 3, 'Noise translation')
+    drift = _vec(v['drift'], 3, 'Noise drift velocity')
+    amplitude = _number(v['amplitude'], 'Noise acceleration', 0)
+    roughness = _number(v['roughness'], 'Roughness', 0)
+    octaves = _positive(v['octaves'], 'Octaves')
+    frequency = _positive(v['frequency'], 'Frequency')
+    jump = _positive(v['frequency_jump'], 'Frequency jump')
+    prim = _existing_or_create(stage, path, True, 'Xform')
+    if (prim.IsA(UsdGeom.Gprim) or _tag(prim, 'field_type') is not None or
+            _tag(prim, 'isf_type') is not None or _tag(prim, 'operation') is not None or
+            _tag(prim, 'velocityKind') is not None):
+        raise AuthoringError(f'{path}: choose a separate Xform for the force')
+    _attr(prim, 'forceKind', 'Token', kind)
+    _float3(prim, 'forceAcceleration', acceleration)
+    _float3(prim, 'forceNoiseTranslation', translation)
+    _float3(prim, 'forceNoiseDrift', drift)
+    for name, value in (('forceNoiseAmplitude', amplitude), ('forceNoiseRoughness', roughness),
+                        ('forceNoiseOctaves', octaves), ('forceNoiseFrequency', frequency),
+                        ('forceNoiseFrequencyJump', jump)):
+        _float(prim, name, value)
+    return prim
+
+
 def author_advection(stage, v):
     _, _, UsdGeom, _, _ = _pxr()
     path = _path(v['path'], 'Advection output path')
@@ -458,7 +488,9 @@ def author_advection(stage, v):
     velocity_path = _path(v['velocity_path'], 'Initial velocity path')
     collision_text = str(v.get('collision_path', '')).strip()
     collision_path = _path(collision_text, 'Collision path') if collision_text else None
-    if path in (density_path, velocity_path, collision_path) or density_path == collision_path:
+    force_text = str(v.get('force_path', '')).strip()
+    force_path = _path(force_text, 'Force path') if force_text else None
+    if path in (density_path, velocity_path, collision_path, force_path) or density_path == collision_path:
         raise AuthoringError('Advection output, density, and collision paths must be distinct')
     for target in (density_path, collision_path):
         if target is None: continue
@@ -469,10 +501,15 @@ def author_advection(stage, v):
     velocity = stage.GetPrimAtPath(velocity_path)
     if not velocity or _tag(velocity, 'velocityKind') is None:
         raise AuthoringError(f'{velocity_path}: select an existing PhysVFX Velocity prim')
+    if force_path:
+        force = stage.GetPrimAtPath(force_path)
+        if not force or _tag(force, 'forceKind') not in ('constant', 'perlin'):
+            raise AuthoringError(f'{force_path}: select an existing PhysVFX Force prim')
     lo, hi = _bounds(v)
     velocity_voxel = _positive(v['velocity_voxel'], 'Velocity voxel size')
     cm_voxel = _positive(v['cm_voxel'], 'CM voxel size') if v['override_cm_voxel'] else 0.0
     time_scale = _positive(v['time_scale'], 'Simulation time scale')
+    emission_rate = _number(v.get('emission_rate', 1.0), 'Emission rate', 0)
     boundary = str(v['boundary_mode'])
     if boundary not in ('free_slip', 'no_slip'):
         raise AuthoringError('Unsupported collision boundary mode')
@@ -483,15 +520,19 @@ def author_advection(stage, v):
     prim = _existing_or_create(stage, path, True, 'Xform')
     old_operation = _tag(prim, 'operation')
     if (prim.IsA(UsdGeom.Gprim) or _tag(prim, 'field_type') is not None or
-            _tag(prim, 'isf_type') is not None or _tag(prim, 'velocityKind') is not None or
+            _tag(prim, 'isf_type') is not None or _tag(prim, 'velocityKind') is not None or _tag(prim, 'forceKind') is not None or
             (old_operation is not None and str(old_operation) != 'advect')):
         raise AuthoringError(f'{path}: choose a separate Xform for advection')
     _attr(prim, 'operation', 'Token', 'advect')
     prim.CreateRelationship('pbvfx:inputs', custom=True).SetTargets([density_path])
     prim.CreateRelationship('pbvfx:velocityInput', custom=True).SetTargets([velocity_path])
     prim.CreateRelationship('pbvfx:collisionInput', custom=True).SetTargets([collision_path] if collision_path else [])
+    prim.CreateRelationship('pbvfx:forceInput', custom=True).SetTargets([force_path] if force_path else [])
     _attr(prim, 'advectionRenderCollider', 'Bool', bool(v['render_collider']))
     _attr(prim, 'advectionBoundary', 'Token', boundary)
+    _attr(prim, 'advectionContinuousEmission', 'Bool', bool(v.get('continuous_emission', False)))
+    _attr(prim, 'advectionStartWithSource', 'Bool', bool(v.get('start_with_source', True)))
+    _float(prim, 'advectionEmissionRate', emission_rate)
     cache_enabled = bool(v.get('use_advection_cache', False))
     cache_dir = str(v.get('advection_cache_dir', '')).strip()
     if cache_enabled and not cache_dir:
@@ -653,7 +694,7 @@ def author_point_noise(stage, v):
     return prim
 
 
-AUTHORS = {'velocity': author_velocity, 'advection': author_advection, 'point_noise': author_point_noise, 'wisp_spline': author_wisp_spline, 'shadow_cache': author_shadow_cache, 'shadow_region': author_shadow_region, 'field': author_field, 'operation': author_operation, 'camera': author_camera,
+AUTHORS = {'force': author_force, 'velocity': author_velocity, 'advection': author_advection, 'point_noise': author_point_noise, 'wisp_spline': author_wisp_spline, 'shadow_cache': author_shadow_cache, 'shadow_region': author_shadow_region, 'field': author_field, 'operation': author_operation, 'camera': author_camera,
            'light': author_light, 'settings': author_settings}
 
 

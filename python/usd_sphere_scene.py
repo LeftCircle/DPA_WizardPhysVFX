@@ -1044,6 +1044,45 @@ def _initial_advection_velocity(stage, prim, scale):
     return fx.make_advection_velocity(fx.FSVals(roughness, octaves, translation, frequency, jump), base, amplitude)
 
 
+def _read_advection_force(stage, prim, scale):
+    """Read static force parameters; animated pattern motion uses simulated time."""
+    path = _relationship_target(prim, 'forceInput', required=False)
+    if not path:
+        return None
+    force = stage.GetPrimAtPath(path)
+    if not force:
+        raise ValueError(f'{prim.GetPath()}: force prim {path} does not exist')
+    kind = str(_custom(force, 'forceKind', ''))
+    if kind not in ('constant', 'perlin'):
+        raise ValueError(f'{path}: expected a PhysVFX Force prim')
+    acceleration = _vec(_custom(force, 'forceAcceleration', (0, 0, 0)), scale)
+    if len(acceleration) != 3:
+        raise ValueError(f'{path}: force acceleration must have three components')
+    result = {'kind': kind, 'acceleration': acceleration}
+    if kind == 'perlin':
+        translation = _vec(_custom(force, 'forceNoiseTranslation', (0, 0, 0)), scale)
+        drift = _vec(_custom(force, 'forceNoiseDrift', (0, 0, 0)), scale)
+        if len(translation) != 3 or len(drift) != 3:
+            raise ValueError(f'{path}: noise translation and drift must have three components')
+        result.update(translation=translation, drift=drift,
+            amplitude=_positive(_custom(force, 'forceNoiseAmplitude', 1.0), 'force noise amplitude', allow_zero=True) * scale,
+            roughness=_positive(_custom(force, 'forceNoiseRoughness', 0.5), 'force noise roughness', allow_zero=True),
+            octaves=_positive(_custom(force, 'forceNoiseOctaves', 3.0), 'force noise octaves'),
+            frequency=_positive(_custom(force, 'forceNoiseFrequency', 1.0), 'force noise frequency') / scale,
+            jump=_positive(_custom(force, 'forceNoiseFrequencyJump', 2.0), 'force noise frequency jump'))
+    return result
+
+
+def _advection_force_delta(force, dt, elapsed):
+    """Integrate acceleration over one substep; time is measured from simulation start."""
+    base = _fxvec(tuple(value * dt for value in force['acceleration']))
+    if force['kind'] == 'constant':
+        return fx.make_constant(base)
+    offset = _fxvec(tuple(x + v * elapsed for x, v in zip(force['translation'], force['drift'])))
+    vals = fx.FSVals(force['roughness'], force['octaves'], offset, force['frequency'], force['jump'])
+    return fx.make_advection_velocity(vals, base, force['amplitude'] * dt)
+
+
 def _advection_cache_key(stage, prim, settings):
     """Hash velocity/collider inputs, including referenced file contents.
 
@@ -1113,6 +1152,9 @@ def _advection_cache_key(stage, prim, settings):
     collision_path = _relationship_target(prim, 'collisionInput', required=False)
     if collision_path:
         visit(collision_path)
+    force_path = _relationship_target(prim, 'forceInput', required=False)
+    if force_path:
+        visit(force_path)
     return digest.hexdigest()
 
 
@@ -1211,15 +1253,35 @@ def _run_advection(stage, prim, source, collider, settings, scale, preview):
     if boundary not in modes:
         raise ValueError(f'{path}: unsupported collision boundary {boundary!r}')
     collision = collider.field if collider is not None else None
+    force = _read_advection_force(stage, prim, scale)
     lower, upper = _fxvec(lo), _fxvec(hi)
-    field = fx.clip_advection_field(source.field, collision, lower, upper, source.is_density)
+    continuous = bool(_custom(prim, 'advectionContinuousEmission', False))
+    emission_rate = _positive(_custom(prim, 'advectionEmissionRate', 1.0), 'emission rate', allow_zero=True)
+    start_with_source = bool(_custom(prim, 'advectionStartWithSource', True))
+    # A signed implicit field must become negative fog density before it can
+    # be added; re-masking an already accumulated density would erase strength.
+    result_is_density = source.is_density or continuous
+    emitter = None
+    if continuous:
+        source_density = source.field if source.is_density else fx.negate(fx.mask(source.field))
+        emitter = fx.clip_advection_field(source_density, collision, lower, upper, True)
+        field = emitter if start_with_source else fx.make_constant(0.0)
+        emitted = fx.scale_density_values(emitter, emission_rate * dt)
+    else:
+        field = fx.clip_advection_field(source.field, collision, lower, upper, source.is_density)
     color = source.color_field
     count = max(0, frame - start) * substeps
     def apply_map(cm):
         nonlocal field, color
-        field = fx.clip_advection_field(fx.make_warp_field(field, cm), collision, lower, upper, source.is_density)
+        field = fx.clip_advection_field(fx.make_warp_field(field, cm), collision, lower, upper, result_is_density)
         if color is not None and not source.color_is_uniform:
             color = fx.make_warp_field(color, cm)
+        if continuous and emission_rate > 0:
+            # Composite the source with the transported density; color is
+            # density-weighted using exactly the same emission impulse.
+            if color is not None and not source.color_is_uniform:
+                color = fx.make_density_weighted_color_field([field, emitted], [color, source.color_field])
+            field = fx.add(field, emitted)
 
     def simulate(directory=None):
         cached = 0
@@ -1251,6 +1313,11 @@ def _run_advection(stage, prim, source, collider, settings, scale, preview):
                 cm = fx.make_stamped_advection_map(velocity, dt, igs_steps, lower, upper, cm_voxel)
             apply_map(cm)
             advected_velocity = fx.make_warp_field(velocity, cm)
+            if force is not None:
+                # Add the acceleration impulse once per substep, then project
+                # the combined velocity and enforce the collision boundary.
+                force_delta = _advection_force_delta(force, dt, (step + 0.5) * dt)
+                advected_velocity = fx.add(advected_velocity, force_delta)
             velocity = fx.project_advection_velocity(advected_velocity, lower, *dims, voxel,
                                                      collision, iterations, modes[boundary])
             if directory:
@@ -1275,7 +1342,7 @@ def _run_advection(stage, prim, source, collider, settings, scale, preview):
     else:
         simulate()
     return SceneObject(path, 'advect', field, source.color, source.rgb, bounds_min=lo, bounds_max=hi,
-                       is_density=source.is_density, color_field=color, color_is_uniform=source.color_is_uniform,
+                       is_density=result_is_density, color_field=color, color_is_uniform=source.color_is_uniform,
                        density_voxel_size=source_voxel)
 
 
@@ -1604,7 +1671,8 @@ class PreviewQuality:
                 raise ValueError(f'Preview {name} must be at least 1')
 
 
-def load_scene(filename, volume_meters_per_unit=1.0, cache_dir="cache", preview=None, static_cache_dir=None):
+def load_scene(filename, volume_meters_per_unit=1.0, cache_dir="cache", preview=None, static_cache_dir=None,
+               level_set_acceleration=False, level_set_voxel_size=0.25, dilate_acceleration_density=False):
     """Return PhysVFX components and combined fields for a USD stage."""
     with _timed(f'Open USD stage {filename}'):
         stage = Usd.Stage.Open(str(filename))
@@ -1613,6 +1681,9 @@ def load_scene(filename, volume_meters_per_unit=1.0, cache_dir="cache", preview=
     with _timed('Read camera, render settings and lights'):
         camera = get_camera_info(stage, volume_meters_per_unit)
         settings = get_render_settings(stage, volume_meters_per_unit, camera)
+        settings.level_set_acceleration = bool(level_set_acceleration)
+        settings.dilate_acceleration_density = bool(dilate_acceleration_density)
+        settings.level_set_voxel_size = _positive(level_set_voxel_size, 'level-set voxel size') * _unit_scale(stage, volume_meters_per_unit)
         if preview:
             settings.width = max(1, round(settings.width * preview.resolution_scale))
             settings.height = max(1, round(settings.height * preview.resolution_scale))
@@ -1622,6 +1693,7 @@ def load_scene(filename, volume_meters_per_unit=1.0, cache_dir="cache", preview=
             settings.density_voxel_size *= preview.voxel_multiplier
             settings.color_voxel_size *= preview.voxel_multiplier
             settings.shadow_voxel_size *= preview.voxel_multiplier
+            settings.level_set_voxel_size *= preview.voxel_multiplier
         lights = get_lights(stage, settings, volume_meters_per_unit)
     with _timed('Build scene fields and operations'):
         objects = get_scene_objects(stage, settings, volume_meters_per_unit, cache_dir, preview, static_cache_dir)
@@ -1660,6 +1732,9 @@ def main(argv=None):
     parser.add_argument('--volume-meters-per-unit', type=float, default=1.0)
     parser.add_argument('--cache-dir', default='cache', help='Directory for named stamp caches (default: cache)')
     parser.add_argument('--static-cache-dir', help='Persistent directory for explicitly static stamp caches')
+    parser.add_argument('--level-set-acceleration', action='store_true', help='Build a level set from sampled density for ray acceleration')
+    parser.add_argument('--level-set-voxel-size', type=float, default=0.25, help='Acceleration voxel size in stage units')
+    parser.add_argument('--dilate-acceleration-density', action='store_true', help='Expand sampled acceleration density by one level-set voxel')
     parser.add_argument('--live-preview', action='store_true', help='Use temporary, reduced-quality interactive rendering')
     parser.add_argument('--live-resolution-scale', type=float, default=0.25)
     parser.add_argument('--live-step-multiplier', type=float, default=4.0)
@@ -1677,7 +1752,8 @@ def main(argv=None):
     try:
         preview = PreviewQuality(args.live_resolution_scale, args.live_step_multiplier,
                                  args.live_voxel_multiplier, args.live_dot_fraction) if args.live_preview else None
-        scene = load_scene(args.scene, args.volume_meters_per_unit, args.cache_dir, preview, args.static_cache_dir)
+        scene = load_scene(args.scene, args.volume_meters_per_unit, args.cache_dir, preview, args.static_cache_dir,
+                           args.level_set_acceleration, args.level_set_voxel_size, args.dilate_acceleration_density)
         if args.save_shadow_cache:
             scene.save_shadow_cache(args.save_shadow_cache)
         if args.output:

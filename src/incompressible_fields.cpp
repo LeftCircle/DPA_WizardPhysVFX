@@ -2,13 +2,98 @@
 #include "field_interface.h"
 
 #include <cstdint>
+#include <cstdlib>
 #include <fstream>
+#include <mutex>
 #include <string>
+#include <algorithm>
+#include <fftw3.h>
+#include <tbb/blocked_range.h>
+#include <tbb/global_control.h>
+#include <tbb/parallel_for.h>
+#include <tbb/task_arena.h>
 
 // NOTE -> Wizard generated
 
 namespace lux{
 
+namespace {
+
+// FFTW's planner state is global. Serialize all non-execution FFTW calls
+// made here when independent advection simulations run concurrently.
+std::mutex& fftw_planner_mutex() {
+    static std::mutex mutex;
+    return mutex;
+}
+
+struct FFTWFree {
+    void operator()(fftw_complex* p) const noexcept {
+        std::lock_guard<std::mutex> guard(fftw_planner_mutex());
+        fftw_free(p);
+    }
+};
+using ComplexBuffer = std::unique_ptr<fftw_complex, FFTWFree>;
+
+ComplexBuffer make_complex_buffer(std::size_t count) {
+    std::lock_guard<std::mutex> guard(fftw_planner_mutex());
+    auto* p = fftw_alloc_complex(count);
+    if (!p) throw std::bad_alloc();
+    return ComplexBuffer(p);
+}
+
+template <typename F>
+void parallel_cells(std::size_t count, F&& fn) {
+    tbb::parallel_for(tbb::blocked_range<std::size_t>(0, count, 4096),
+        [&](const tbb::blocked_range<std::size_t>& range) {
+            for (std::size_t i = range.begin(); i != range.end(); ++i) fn(i);
+        });
+}
+
+#ifdef PBVFX_FFTW_THREADS
+int fftw_thread_count() {
+    const char* text = std::getenv("PHYSVFX_FFT_THREADS");
+    if (text && *text) {
+        char* end = nullptr;
+        const long value = std::strtol(text, &end, 10);
+        if (*end || value < 1 || value > 1024)
+            throw std::invalid_argument("PHYSVFX_FFT_THREADS must be an integer between 1 and 1024");
+        return static_cast<int>(value);
+    }
+    // Avoid launching very large FFT thread pools for the typical small grid.
+    const int arena_threads = tbb::this_task_arena::max_concurrency();
+    const auto limit = tbb::global_control::active_value(tbb::global_control::max_allowed_parallelism);
+    return std::max(1, std::min({8, arena_threads, static_cast<int>(std::min<std::size_t>(limit, 1024))}));
+}
+#endif
+
+void transform(fftw_complex* data, int nx, int ny, int nz, int direction) {
+    fftw_plan plan;
+    {
+        std::lock_guard<std::mutex> guard(fftw_planner_mutex());
+#ifdef PBVFX_FFTW_THREADS
+        static bool initialized = false;
+        if (!initialized) {
+            if (!fftw_init_threads()) throw std::runtime_error("Could not initialize FFTW threads");
+            initialized = true;
+        }
+        fftw_plan_with_nthreads(fftw_thread_count());
+#endif
+        plan = fftw_plan_dft_3d(nx, ny, nz, data, data, direction, FFTW_ESTIMATE);
+    }
+    if (!plan) throw std::runtime_error("Could not create FFTW plan");
+    fftw_execute(plan);
+    {
+        std::lock_guard<std::mutex> guard(fftw_planner_mutex());
+        fftw_destroy_plan(plan);
+    }
+}
+
+int derivative_mode(int index, int size) {
+    if (size % 2 == 0 && index == size / 2) return 0;
+    return index <= size / 2 ? index : index - size;
+}
+
+} // namespace
 
 void project_incompressible(
     std::vector<Vec3>& velocity,
@@ -45,7 +130,7 @@ void project_incompressible(
     auto uy = make_complex_buffer(count);
     auto uz = make_complex_buffer(count);
 
-    for (std::size_t i = 0; i < count; ++i) {
+    parallel_cells(count, [&](std::size_t i) {
         ux.get()[i][0] = velocity[i].x;
         ux.get()[i][1] = 0.0;
 
@@ -54,7 +139,7 @@ void project_incompressible(
 
         uz.get()[i][0] = velocity[i].z;
         uz.get()[i][1] = 0.0;
-    }
+    });
 
     transform(ux.get(), nx, ny, nz, FFTW_FORWARD);
     transform(uy.get(), nx, ny, nz, FFTW_FORWARD);
@@ -62,42 +147,26 @@ void project_incompressible(
 
     constexpr double pi = 3.14159265358979323846;
 
-    for (int i = 0; i < nx; ++i) {
+    parallel_cells(count, [&](std::size_t index) {
+        const int i = static_cast<int>(index / (sy * sz));
+        const auto rest = index % (sy * sz);
+        const int j = static_cast<int>(rest / sz);
+        const int k = static_cast<int>(rest % sz);
         const double kx = 2.0 * pi * derivative_mode(i, nx) / lx;
-
-        for (int j = 0; j < ny; ++j) {
-            const double ky = 2.0 * pi * derivative_mode(j, ny) / ly;
-
-            for (int k = 0; k < nz; ++k) {
-                const double kz = 2.0 * pi * derivative_mode(k, nz) / lz;
-
-                const double k_squared = kx * kx + ky * ky + kz * kz;
-                if (k_squared == 0.0) {
-                    continue;
-                }
-
-                const std::size_t index =
-                    (static_cast<std::size_t>(i) * sy +
-                     static_cast<std::size_t>(j)) * sz +
-                    static_cast<std::size_t>(k);
-
-                // Apply the same real projection to both the real and
-                // imaginary parts of the complex velocity coefficients.
-                for (int part = 0; part < 2; ++part) {
-                    const double dot =
-                        kx * ux.get()[index][part] +
-                        ky * uy.get()[index][part] +
-                        kz * uz.get()[index][part];
-
-                    const double factor = dot / k_squared;
-
-                    ux.get()[index][part] -= kx * factor;
-                    uy.get()[index][part] -= ky * factor;
-                    uz.get()[index][part] -= kz * factor;
-                }
-            }
+        const double ky = 2.0 * pi * derivative_mode(j, ny) / ly;
+        const double kz = 2.0 * pi * derivative_mode(k, nz) / lz;
+        const double k_squared = kx * kx + ky * ky + kz * kz;
+        if (k_squared == 0.0) return;
+        // Apply the same real projection to both complex components.
+        for (int part = 0; part < 2; ++part) {
+            const double dot = kx * ux.get()[index][part] +
+                ky * uy.get()[index][part] + kz * uz.get()[index][part];
+            const double factor = dot / k_squared;
+            ux.get()[index][part] -= kx * factor;
+            uy.get()[index][part] -= ky * factor;
+            uz.get()[index][part] -= kz * factor;
         }
-    }
+    });
 
     transform(ux.get(), nx, ny, nz, FFTW_BACKWARD);
     transform(uy.get(), nx, ny, nz, FFTW_BACKWARD);
@@ -105,11 +174,11 @@ void project_incompressible(
 
     const double normalization = 1.0 / static_cast<double>(count);
 
-    for (std::size_t i = 0; i < count; ++i) {
+    parallel_cells(count, [&](std::size_t i) {
         velocity[i].x = ux.get()[i][0] * normalization;
         velocity[i].y = uy.get()[i][0] * normalization;
         velocity[i].z = uz.get()[i][0] * normalization;
-    }
+    });
 }
 
 
@@ -171,9 +240,6 @@ vspv sample_project_and_wrap(const vspv& field, const Vector& origin,
     if (sx > max / sy || sx * sy > max / sz || sx * sy * sz > max / sizeof(Vec3)) {
         throw std::overflow_error("Velocity grid size overflows size_t");
     }
-    const auto index = [sy, sz](int i, int j, int k) -> std::size_t {
-        return (static_cast<std::size_t>(i) * sy + static_cast<std::size_t>(j)) * sz + static_cast<std::size_t>(k);
-    };
     auto samples = std::make_shared<std::vector<Vec3>>(sx * sy * sz);
     // Cache collision samples and normals; the field is static during a projection.
     std::vector<unsigned char> solid, normal_constraint;
@@ -185,10 +251,13 @@ vspv sample_project_and_wrap(const vspv& field, const Vector& origin,
             normals.resize(samples->size());
         }
     }
-    for (int i = 0; i < nx; ++i) for (int j = 0; j < ny; ++j) for (int k = 0; k < nz; ++k) {
+    parallel_cells(samples->size(), [&](std::size_t cell) {
+        const int i = static_cast<int>(cell / (sy * sz));
+        const std::size_t remainder = cell % (sy * sz);
+        const int j = static_cast<int>(remainder / sz);
+        const int k = static_cast<int>(remainder % sz);
         const Vector p = origin + Vector(i * voxel_size, j * voxel_size, k * voxel_size);
         const Vector v = field->eval(p);
-        const auto cell = index(i, j, k);
         (*samples)[cell] = {v.x(), v.y(), v.z()};
         if (collision) {
             const float phi = collision->eval(p);
@@ -216,13 +285,13 @@ vspv sample_project_and_wrap(const vspv& field, const Vector& origin,
                 // A flat/undefined normal deep inside a solid falls back to zero.
             }
         }
-    }
+    });
     const int iterations = collision ? boundary_iterations : 1;
     for (int iteration = 0; iteration < iterations; ++iteration) {
         project_incompressible(*samples, nx, ny, nz,
                                nx * voxel_size, ny * voxel_size, nz * voxel_size);
         if (collision) {
-            for (std::size_t cell = 0; cell < solid.size(); ++cell) {
+            parallel_cells(solid.size(), [&](std::size_t cell) {
                 if (boundary_mode == CollisionBoundaryMode::NoSlip) {
                     if (solid[cell]) (*samples)[cell] = {0.0, 0.0, 0.0};
                 } else if (normal_constraint[cell]) {
@@ -233,7 +302,7 @@ vspv sample_project_and_wrap(const vspv& field, const Vector& origin,
                 } else if (solid[cell]) {
                     (*samples)[cell] = {0.0, 0.0, 0.0};
                 }
-            }
+            });
         }
     }
 

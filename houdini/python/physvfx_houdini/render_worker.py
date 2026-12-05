@@ -22,12 +22,13 @@ def viewer_command(viewer, image, gamma=1.0, watch=False):
     return command
 
 
-def render_and_view(python, script, usd, image, viewer, cache_dir, open_viewer=True, static_cache_dir=None, gamma=1.0):
+def render_and_view(python, script, usd, image, viewer, cache_dir, open_viewer=True, static_cache_dir=None, gamma=1.0, level_set_args=()):
     image = Path(image)
     fd, temp = tempfile.mkstemp(prefix='.physvfx_render_', suffix=image.suffix, dir=str(image.parent))
     os.close(fd)
     try:
         command = [python, '-u', script, usd, '--output', temp, '--cache-dir', cache_dir]
+        command.extend(level_set_args)
         if static_cache_dir is not None:
             command += ['--static-cache-dir', static_cache_dir]
         print(f'[PhysVFX] Rendering {usd} to {image}', flush=True)
@@ -44,7 +45,7 @@ def render_and_view(python, script, usd, image, viewer, cache_dir, open_viewer=T
         if os.path.exists(temp): os.unlink(temp)
 
 
-def render_progressively(python, script, usd, image, viewer, cache_dir, gamma=1.0):
+def render_progressively(python, script, usd, image, viewer, cache_dir, gamma=1.0, level_set_args=()):
     """Show atomic preview updates without replacing the previous final image."""
     image = Path(image)
     output_fd, output = tempfile.mkstemp(prefix='.physvfx_render_', suffix=image.suffix, dir=str(image.parent))
@@ -59,6 +60,7 @@ def render_progressively(python, script, usd, image, viewer, cache_dir, gamma=1.
         os.unlink(preview)  # The first atomic publish creates this unique path.
         command = [python, '-u', script, usd, '--output', output, '--cache-dir', cache_dir,
                    '--preview-image', preview]
+        command.extend(level_set_args)
         print(f'[PhysVFX] Preparing progressive render of {usd}; the viewer opens after the first pass.', flush=True)
         renderer = subprocess.Popen(command)
         while True:
@@ -120,7 +122,15 @@ def main(argv=None):
     parser.add_argument('--progressive', action='store_true')
     parser.add_argument('--sequence-manifest')
     parser.add_argument('--display-gamma', type=float, default=1.0)
+    parser.add_argument('--level-set-acceleration', action='store_true')
+    parser.add_argument('--level-set-voxel-size', type=float, default=0.25)
+    parser.add_argument('--dilate-acceleration-density', action='store_true')
     args = parser.parse_args(argv)
+    level_set_args = []
+    if args.level_set_acceleration:
+        level_set_args = ['--level-set-acceleration', '--level-set-voxel-size', str(args.level_set_voxel_size)]
+        if args.dilate_acceleration_density:
+            level_set_args.append('--dilate-acceleration-density')
     try:
         viewer_command(args.viewer, args.image, args.display_gamma)
     except ValueError as exc:
@@ -136,16 +146,16 @@ def main(argv=None):
                     # Dynamic caches are frame-local. Explicitly static named
                     # caches use the persistent directory chosen by the user.
                     with tempfile.TemporaryDirectory(prefix='physvfx_frame_cache_') as cache:
-                        render_and_view(args.python, args.script, entry['usd'], entry['image'], args.viewer, cache, False, args.cache_dir, args.display_gamma)
+                        render_and_view(args.python, args.script, entry['usd'], entry['image'], args.viewer, cache, False, args.cache_dir, args.display_gamma, level_set_args)
                 if frames:
                     subprocess.Popen(viewer_command(args.viewer, frames[-1]['image'], args.display_gamma))
             finally:
                 os.unlink(args.sequence_manifest)
         else:
             if args.progressive:
-                render_progressively(args.python, args.script, args.usd, args.image, args.viewer, args.cache_dir, args.display_gamma)
+                render_progressively(args.python, args.script, args.usd, args.image, args.viewer, args.cache_dir, args.display_gamma, level_set_args)
             else:
-                render_and_view(args.python, args.script, args.usd, args.image, args.viewer, args.cache_dir, gamma=args.display_gamma)
+                render_and_view(args.python, args.script, args.usd, args.image, args.viewer, args.cache_dir, gamma=args.display_gamma, level_set_args=level_set_args)
     except RenderCancelled:
         print('[PhysVFX] Render cancelled.', flush=True)
         return 130

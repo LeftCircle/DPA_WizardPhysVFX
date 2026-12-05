@@ -55,6 +55,70 @@ class AdvectionSceneTests(unittest.TestCase):
         self.assertEqual(result.color_field, ('warp', ('warp', 'color0', self.maps[0][-1]), self.maps[1][-1]))
         self.assertEqual(result.field[1][2], self.maps[1][-1])
 
+    def test_emission_adds_per_second_and_can_start_empty(self):
+        fx = self.module.fx
+        fx.clip_advection_field = lambda field, *args: field
+        fx.make_warp_field = lambda field, cm: field
+        fx.scale_density_values = lambda field, factor: field * factor
+        fx.add = lambda a, b: a + b
+        fx.make_constant = lambda value: value
+        source = self.module.SceneObject('/density', 'wisp', -2.0, 'pink', (1,.2,.5),
+                                         is_density=True, color_field='pink', color_is_uniform=True)
+        self.prim.values.update({'pbvfx:advectionFrame': 2, 'pbvfx:advectionContinuousEmission': True,
+                                 'pbvfx:advectionEmissionRate': 0.5})
+        for start_with_source in (False, True):
+            self.prim.values['pbvfx:advectionStartWithSource'] = start_with_source
+            results = []
+            for substeps in (1, 4):
+                self.prim.values['pbvfx:advectionSubsteps'] = substeps
+                result = self.module._run_advection(self.stage, self.prim, source, None, self.settings, 1.0, None)
+                self.assertTrue(result.is_density)
+                self.assertEqual(result.color_field, 'pink')
+                results.append(result.field)
+            expected = (-2.0 if start_with_source else 0.0) - 1.0 / 24
+            self.assertAlmostEqual(results[0], expected)
+            self.assertAlmostEqual(results[1], expected)
+
+    def test_emission_masks_implicit_source_and_blends_varying_colors(self):
+        fx = self.module.fx
+        fx.scale_density_values = lambda field, amount: ('emitted', field, amount)
+        fx.add = lambda a, b: ('add', a, b)
+        self.source.is_density = False
+        self.prim.values.update({'pbvfx:advectionFrame': 2, 'pbvfx:advectionContinuousEmission': True,
+                                 'pbvfx:advectionEmissionRate': 2.0})
+        result = self.module._run_advection(self.stage, self.prim, self.source, None, self.settings, 1.0, None)
+        self.assertTrue(result.is_density)
+        self.assertEqual(result.field[0], 'add')
+        advected, emitted = result.field[1:]
+        self.assertEqual(advected[0], 'clip')
+        self.assertTrue(advected[-1])
+        self.assertEqual(emitted[0], 'emitted')
+        self.assertEqual(emitted[1][1], ('negate', ('mask', 'density0')))
+        self.assertAlmostEqual(emitted[2], 2.0 / 24)
+        self.assertEqual(result.color_field[0], 'weighted_color')
+        self.assertEqual(result.color_field[1], [advected, emitted])
+        self.assertEqual(result.color_field[2][-1], 'color0')
+
+    def test_cached_maps_replay_each_emission_and_color(self):
+        fx = self.module.fx
+        fx.scale_density_values = lambda field, amount: ('emitted', field, amount)
+        fx.add = lambda a, b: ('add', a, b)
+        fx.make_advection_map_grid = lambda *args: list(fx.make_stamped_advection_map(*args))
+        fx.advection_map_from_grid = lambda grid: tuple(grid)
+        def save_json(value, filename): Path(filename).write_text(json.dumps(value))
+        fx.save_advection_map_grid = save_json
+        fx.load_named_vector_grid = lambda filename, name: json.loads(Path(filename).read_text())
+        fx.save_advection_velocity = lambda value, origin, nx, ny, nz, vs, filename: save_json(value, filename)
+        fx.load_advection_velocity = lambda origin, nx, ny, nz, vs, filename: json.loads(Path(filename).read_text())
+        with tempfile.TemporaryDirectory() as tmp, patch.object(self.module, '_advection_cache_key', return_value='test'):
+            self.prim.values.update({'pbvfx:advectionCacheEnabled': True, 'pbvfx:advectionCacheDirectory': tmp,
+                                     'pbvfx:advectionContinuousEmission': True, 'pbvfx:advectionEmissionRate': 1.0})
+            first = self.module._run_advection(self.stage, self.prim, self.source, None, self.settings, 1.0, None)
+            repeated = self.module._run_advection(self.stage, self.prim, self.source, None, self.settings, 1.0, None)
+            self.assertEqual(len(self.projects), 3)
+            self.assertEqual(first.field, repeated.field)
+            self.assertEqual(first.color_field, repeated.color_field)
+
     def test_start_frame_and_explicit_cm_override(self):
         self.prim.values['pbvfx:advectionFrame'] = 1
         self.prim.values['pbvfx:advectionCMVoxel'] = 0.35
@@ -79,6 +143,124 @@ class AdvectionSceneTests(unittest.TestCase):
         self.prim.values['pbvfx:advectionBoundsMax'] = (-3, 2, 2)
         with self.assertRaises(ValueError):
             self.module._run_advection(self.stage, self.prim, self.source, collider, self.settings, 1.0, None)
+
+    def test_force_is_integrated_per_substep_before_projection(self):
+        force = Prim(None, '/force', {'pbvfx:forceKind': 'constant',
+                                     'pbvfx:forceAcceleration': (0, -4, 0)})
+        self.stage.GetPrimAtPath = lambda p: {'/v': self.velocity, '/density': self.input, '/force': force}.get(str(p))
+        self.prim.values.update({'pbvfx:forceInput': ['/force'], 'pbvfx:advectionFrame': 2,
+                                 'pbvfx:advectionSubsteps': 4})
+        self.module.fx.add = lambda a, b: ('add', a, b)
+        collider = self.module.SceneObject('/collider', 'plane', 'solid', 'white', (1,1,1))
+        self.module._run_advection(self.stage, self.prim, self.source, collider, self.settings, 1.0, None)
+        self.assertEqual(len(self.projects), 5)
+        deltas = []
+        for i, projected in enumerate(self.projects[1:]):
+            combined = projected[0]
+            self.assertEqual(combined[0], 'add')
+            self.assertEqual(combined[1], ('warp', self.projects[i][-1], self.maps[i][-1]))
+            self.assertEqual(projected[4], 'solid')
+            deltas.append(combined[2][1][1])
+        self.assertAlmostEqual(sum(deltas), -4 / 24)
+
+    def test_constant_force_has_same_integrated_impulse_with_more_substeps(self):
+        force = Prim(None, '/force', {'pbvfx:forceKind': 'constant',
+                                     'pbvfx:forceAcceleration': (0, -4, 0)})
+        self.stage.GetPrimAtPath = lambda p: {'/v': self.velocity, '/density': self.input, '/force': force}.get(str(p))
+        self.prim.values.update({'pbvfx:forceInput': ['/force'], 'pbvfx:advectionFrame': 2})
+        fx = self.module.fx
+        outputs = []
+        fx.make_constant = lambda vec: tuple(vec)
+        fx.add = lambda a, b: tuple(x + y for x, y in zip(a, b))
+        fx.make_warp_field = lambda field, cm: field
+        fx.make_stamped_advection_map = lambda *args: 'identity_map'
+        def project(field, *args):
+            outputs.append(field)
+            return field
+        fx.project_advection_velocity = project
+        with patch.object(self.module, '_initial_advection_velocity', return_value=(0.0, 0.0, 0.0)):
+            self.prim.values['pbvfx:advectionSubsteps'] = 1
+            self.module._run_advection(self.stage, self.prim, self.source, None, self.settings, 1.0, None)
+            one = outputs[-1]
+            outputs.clear()
+            self.prim.values['pbvfx:advectionSubsteps'] = 4
+            self.module._run_advection(self.stage, self.prim, self.source, None, self.settings, 1.0, None)
+            four = outputs[-1]
+        self.assertAlmostEqual(one[1], -4 / 24)
+        self.assertAlmostEqual(four[1], one[1])
+
+    def test_perlin_force_uses_stage_units_and_continuous_simulated_time(self):
+        force = Prim(None, '/force', {'pbvfx:forceKind': 'perlin',
+            'pbvfx:forceAcceleration': (1, 2, 3), 'pbvfx:forceNoiseAmplitude': 2,
+            'pbvfx:forceNoiseFrequency': 0.5, 'pbvfx:forceNoiseTranslation': (2, 0, 0),
+            'pbvfx:forceNoiseDrift': (4, 0, 0)})
+        self.stage.GetPrimAtPath = lambda p: {'/v': self.velocity, '/density': self.input, '/force': force}.get(str(p))
+        self.prim.values.update({'pbvfx:forceInput': ['/force'], 'pbvfx:advectionFrame': 2,
+                                 'pbvfx:advectionSubsteps': 2})
+        self.module.fx.add = lambda a, b: ('add', a, b)
+        self.module._run_advection(self.stage, self.prim, self.source, None, self.settings, 2.0, None)
+        dt = 1 / 48
+        for i in range(2):
+            delta = self.projects[i + 1][0][2]
+            self.assertEqual(delta[0], 'initial')
+            vals, base, amplitude = delta[1]
+            self.assertEqual(vals[0], 'noise')
+            self.assertAlmostEqual(vals[1][2][0], 4 + 8 * (i + 0.5) * dt)
+            self.assertEqual(vals[1][3], 0.25)
+            self.assertAlmostEqual(base[0], 2 * dt)
+            self.assertAlmostEqual(amplitude, 4 * dt)
+
+    def test_invalid_force_target_fails(self):
+        self.prim.values['pbvfx:forceInput'] = ['/missing']
+        with self.assertRaisesRegex(ValueError, 'force prim'):
+            self.module._run_advection(self.stage, self.prim, self.source, None, self.settings, 1.0, None)
+
+    def test_force_parameters_participate_in_cache_key(self):
+        class KeyAttr:
+            def __init__(self, name, value): self.name, self.value = name, value
+            def GetName(self): return self.name
+            def HasAuthoredValueOpinion(self): return True
+            def Get(self): return self.value
+        class KeyPrim(Prim):
+            def GetTypeName(self): return 'Xform'
+            def GetAttributes(self): return [KeyAttr(k, v) for k, v in self.values.items()]
+            def GetRelationships(self): return []
+            def GetChildren(self): return []
+        force = KeyPrim(None, '/force', {'pbvfx:forceKind': 'perlin', 'pbvfx:forceNoiseAmplitude': 2.0})
+        velocity = KeyPrim(None, '/v', {'pbvfx:velocityKind': 'perlin'})
+        self.stage.GetPrimAtPath = lambda p: {'/v': velocity, '/force': force}.get(str(p))
+        self.prim.values['pbvfx:forceInput'] = ['/force']
+        key = self.module._advection_cache_key(self.stage, self.prim, {'dt': 0.1})
+        force.values['pbvfx:forceNoiseAmplitude'] = 3.0
+        self.assertNotEqual(key, self.module._advection_cache_key(self.stage, self.prim, {'dt': 0.1}))
+        self.prim.values['pbvfx:forceInput'] = []
+        self.assertNotEqual(key, self.module._advection_cache_key(self.stage, self.prim, {'dt': 0.1}))
+
+    def test_force_resume_uses_correct_substep_time_without_double_application(self):
+        fx = self.module.fx
+        force = Prim(None, '/force', {'pbvfx:forceKind': 'perlin', 'pbvfx:forceNoiseDrift': (1, 0, 0)})
+        self.stage.GetPrimAtPath = lambda p: {'/v': self.velocity, '/density': self.input, '/force': force}.get(str(p))
+        self.prim.values['pbvfx:forceInput'] = ['/force']
+        applied = []
+        fx.add = lambda a, b: applied.append(b) or ('add', a, b)
+        fx.make_advection_map_grid = lambda *args: list(fx.make_stamped_advection_map(*args))
+        fx.advection_map_from_grid = lambda grid: tuple(grid)
+        def save_json(value, filename): Path(filename).write_text(json.dumps(value))
+        fx.save_advection_map_grid = save_json
+        fx.load_named_vector_grid = lambda filename, name: json.loads(Path(filename).read_text())
+        fx.save_advection_velocity = lambda value, origin, nx, ny, nz, vs, filename: save_json(value, filename)
+        fx.load_advection_velocity = lambda origin, nx, ny, nz, vs, filename: json.loads(Path(filename).read_text())
+        with tempfile.TemporaryDirectory() as tmp, patch.object(self.module, '_advection_cache_key', return_value='test'):
+            self.prim.values.update({'pbvfx:advectionCacheEnabled': True, 'pbvfx:advectionCacheDirectory': tmp})
+            self.module._run_advection(self.stage, self.prim, self.source, None, self.settings, 1.0, None)
+            self.assertEqual(len(applied), 2)
+            self.module._run_advection(self.stage, self.prim, self.source, None, self.settings, 1.0, None)
+            self.assertEqual(len(applied), 2)
+            self.prim.values['pbvfx:advectionFrame'] = 4
+            self.module._run_advection(self.stage, self.prim, self.source, None, self.settings, 1.0, None)
+            self.assertEqual(len(applied), 3)
+            # FSVals translation at midpoint of absolute substep 3.
+            self.assertAlmostEqual(applied[-1][1][0][1][2][0], 2.5 / 24)
 
     def test_cache_reuses_steps_resumes_and_recovers_from_corruption(self):
         fx = self.module.fx

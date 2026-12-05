@@ -116,6 +116,16 @@ void render_usd_scene(const vspf& density, const vspc& color, const Camera& came
     marcher.set_exticntion_coefficient(rs.kappa);
     marcher.set_Tmin(0.001f);
     auto start = Clock::now();
+    if (rs.level_set_acceleration) {
+        if (!positive(rs.level_set_voxel_size))
+            throw std::invalid_argument("Level-set voxel size must be positive and finite");
+        std::cout << "[PhysVFX] Build density acceleration level set: starting" << std::endl;
+        auto levelset = make_density_acceleration_levelset(density, lo, hi,
+            rs.level_set_voxel_size, rs.dilate_acceleration_density);
+        if (levelset) marcher.add_levelset(levelset);
+        else std::cout << "[PhysVFX] No occupied acceleration samples; using the full ray marcher" << std::endl;
+        report_elapsed("Build density acceleration level set", start);
+    }
     for (size_t i = 0; i < lights.size(); ++i) {
         const auto& light = lights[i];
         const auto label = "Shadow map " + std::to_string(i + 1) + "/" + std::to_string(lights.size());

@@ -8,6 +8,7 @@ from .spline_channels import CHANNELS, resolve_guides
 _render_jobs = {}
 
 NODE_LABELS = {
+    'force': 'PhysVFX Force',
     'velocity': 'PhysVFX Velocity',
     'advection': 'PhysVFX Advection',
     'point_noise': 'PhysVFX Point Noise',
@@ -216,6 +217,10 @@ def create_node(kind, network=None, source=None):
             source_path = source.parm('pv_path')
             if source_path is not None:
                 node.parm('pv_region_path').set(source_path.evalAsString())
+        if kind == 'advection' and source is not None and source.userData('physvfx_node_kind') == 'force':
+            source_path = source.parm('pv_path')
+            if source_path is not None:
+                node.parm('pv_force_path').set(source_path.evalAsString())
         code_parm = node.parm('python')
         if code_parm is None:
             # The displayed label is stable even if a Houdini release renames
@@ -466,6 +471,20 @@ def _render_programs(values):
     return _resolve_renderer_python(values['render_python']), script, repo, viewer
 
 
+def _level_set_args(values):
+    """Shared renderer arguments for stills, sequences, and live previews."""
+    import math
+    if not values.get('level_set_acceleration', False):
+        return []
+    voxel = float(values.get('level_set_voxel_size', 0.25))
+    if not math.isfinite(voxel) or voxel <= 0:
+        raise ValueError('Level Set Voxel Size must be positive and finite')
+    result = ['--level-set-acceleration', '--level-set-voxel-size', str(voxel)]
+    if values.get('dilate_acceleration_density', True):
+        result.append('--dilate-acceleration-density')
+    return result
+
+
 def _numbered_paths(node, parm_name, frames):
     from pathlib import Path
     parm = node.parm('pv_' + parm_name)
@@ -548,6 +567,7 @@ def _render_range(node, v):
                    '--usd', str(usds[0]), '--image', str(images[0]), '--viewer', str(viewer),
                    '--cache-dir', v['render_stamp_dir'], '--sequence-manifest', manifest,
                    '--display-gamma', str(gamma)]
+        command += _level_set_args(v)
         process = subprocess.Popen(command, cwd=str(repo), env=_renderer_environment(repo),
                                    start_new_session=(os.name == 'posix'))
     except Exception:
@@ -611,6 +631,7 @@ def render_and_view(node):
                '--script', str(script), '--usd', str(usd), '--image', str(image),
                '--viewer', str(viewer), '--cache-dir', v['render_stamp_dir'],
                '--display-gamma', str(gamma)]
+    command += _level_set_args(v)
     if v['progressive_preview']:
         command.append('--progressive')
     try:

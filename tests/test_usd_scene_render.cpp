@@ -19,6 +19,25 @@ using namespace lux;
 static_assert(std::is_invocable_r_v<GridPtr<float>, decltype(&make_dsm_grid),
     vspf, float, const coordbbox&, const PointLight&, float, float>);
 
+TEST_CASE("acceleration density dilation expands a separate sampled support") {
+    openvdb::initialize();
+    const auto density = funcfield<float>([](const Vector& p) {
+        return p.magnitude() < 0.2 ? -1.0f : 0.0f;
+    });
+    const Vector lo(-2, -2, -2), hi(2, 2, 2);
+    auto plain = make_density_acceleration_levelset(density, lo, hi, 1.0f, false);
+    auto expanded = make_density_acceleration_levelset(density, lo, hi, 1.0f, true);
+    REQUIRE(plain);
+    REQUIRE(expanded);
+    REQUIRE(plain->tree().getValue(openvdb::Coord(0, 0, 0)) < 0);
+    REQUIRE(plain->tree().getValue(openvdb::Coord(1, 0, 0)) > 0);
+    REQUIRE(expanded->tree().getValue(openvdb::Coord(1, 0, 0)) < 0);
+    REQUIRE(expanded->tree().getValue(openvdb::Coord(1, 1, 1)) < 0);
+    REQUIRE(density->eval(Vector(1, 0, 0)) == 0.0f);
+    const auto empty = make_constant(0.0f);
+    REQUIRE_FALSE(make_density_acceleration_levelset(empty, lo, hi, 1.0f, true));
+}
+
 TEST_CASE("general USD renderer writes red and green volumes") {
     const auto left = isf_sphere(Vector(-1, 0, 0), 0.65f);
     const auto right = isf_sphere(Vector(1, 0, 0), 0.65f);

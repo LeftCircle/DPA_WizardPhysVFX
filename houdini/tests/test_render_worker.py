@@ -13,6 +13,21 @@ from physvfx_houdini.render_worker import render_and_view, render_progressively,
 
 
 class RenderWorkerTests(unittest.TestCase):
+    def test_acceleration_options_reach_renderer(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            output = Path(tmp) / 'image.exr'
+            with patch('physvfx_houdini.render_worker.subprocess.run') as run:
+                def write_image(command, **kwargs):
+                    self.assertIn('--level-set-acceleration', command)
+                    self.assertIn('--dilate-acceleration-density', command)
+                    self.assertEqual(command[command.index('--level-set-voxel-size') + 1], '0.3')
+                    Path(command[command.index('--output') + 1]).write_text('image')
+                    return type('Result', (), {'returncode': 0})()
+                run.side_effect = write_image
+                render_and_view('python', 'script', 'scene', output, 'viewer', 'cache', False,
+                                level_set_args=['--level-set-acceleration', '--level-set-voxel-size', '0.3',
+                                                '--dilate-acceleration-density'])
+            self.assertEqual(output.read_text(), 'image')
     def test_display_gamma_viewer_arguments_and_validation(self):
         self.assertEqual(viewer_command('viewer', 'frame.exr', 0.5, True),
                          ['viewer', '-image', 'frame.exr', '--watch', '--display-gamma', '0.5'])

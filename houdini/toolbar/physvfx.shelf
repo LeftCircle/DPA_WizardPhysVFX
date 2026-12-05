@@ -8,6 +8,7 @@
     <memberTool name="physvfx_shadow_cache"/>
     <memberTool name="physvfx_operation"/>
     <memberTool name="physvfx_velocity"/>
+    <memberTool name="physvfx_force"/>
     <memberTool name="physvfx_advection"/>
     <memberTool name="physvfx_camera"/>
     <memberTool name="physvfx_light"/>
@@ -18,6 +19,10 @@
   <tool name="physvfx_velocity" label="PhysVFX Velocity" icon="LOP_python">
     <script scriptType="python"><![CDATA[import physvfx_houdini
 physvfx_houdini.create_node('velocity')]]></script>
+  </tool>
+  <tool name="physvfx_force" label="PhysVFX Force" icon="LOP_python">
+    <script scriptType="python"><![CDATA[import physvfx_houdini
+physvfx_houdini.create_node('force')]]></script>
   </tool>
   <tool name="physvfx_advection" label="PhysVFX Advection" icon="LOP_python">
     <script scriptType="python"><![CDATA[import physvfx_houdini

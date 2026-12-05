@@ -51,6 +51,9 @@ public:
     float shadow_kappa = 3.0;
     float shadow_step = 0.01;
     float cam_dist = 10.0;
+    bool level_set_acceleration = false;
+    bool dilate_acceleration_density = true;
+    float level_set_voxel_size = 0.25f;
 
 private:
     float _density_vs = 0.025;

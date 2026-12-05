@@ -112,6 +112,20 @@ class AuthoringContractTests(unittest.TestCase):
         self.addCleanup(self.modules.stop)
         self.stage = Stage()
 
+    def test_advection_emission_parameters_are_authored_and_validated(self):
+        author(self.stage, 'velocity', defaults('velocity'))
+        self.stage.DefinePrim('/World/Input', 'Mesh')
+        values = defaults('advection')
+        values.update(density_path='/World/Input', continuous_emission=True,
+                      emission_rate=2.5, start_with_source=False)
+        prim = author(self.stage, 'advection', values)
+        self.assertTrue(prim.attrs['pbvfx:advectionContinuousEmission'].Get())
+        self.assertFalse(prim.attrs['pbvfx:advectionStartWithSource'].Get())
+        self.assertEqual(prim.attrs['pbvfx:advectionEmissionRate'].Get(), 2.5)
+        for invalid in (-1, float('nan'), float('inf')):
+            values['emission_rate'] = invalid
+            with self.assertRaises(AuthoringError): author(self.stage, 'advection', values)
+
     def test_advection_authors_velocity_relationships_and_frame(self):
         velocity = defaults('velocity')
         author(self.stage, 'velocity', velocity)
@@ -141,6 +155,27 @@ class AuthoringContractTests(unittest.TestCase):
         v['advection_cache_dir'] = '/tmp/advection-test'
         v['collision_path'] = '/World/Input'
         with self.assertRaises(AuthoringError): author(self.stage, 'advection', v)
+
+    def test_force_and_advection_relationships(self):
+        author(self.stage, 'velocity', defaults('velocity'))
+        self.stage.DefinePrim('/World/Input', 'Mesh')
+        force = defaults('force')
+        force.update(acceleration=(0, -2, 0), amplitude=3, drift=(0, 1, 0))
+        prim = author(self.stage, 'force', force)
+        self.assertEqual(prim.attrs['pbvfx:forceKind'].Get(), 'perlin')
+        self.assertEqual(prim.attrs['pbvfx:forceAcceleration'].Get(), (0, -2, 0))
+        self.assertEqual(prim.attrs['pbvfx:forceNoiseDrift'].Get(), (0, 1, 0))
+        advection = defaults('advection')
+        advection.update(density_path='/World/Input', force_path='/World/Force')
+        adv = author(self.stage, 'advection', advection)
+        self.assertEqual(adv.rels['pbvfx:forceInput'].GetTargets(), ['/World/Force'])
+        advection['force_path'] = ''
+        author(self.stage, 'advection', advection)
+        self.assertEqual(adv.rels['pbvfx:forceInput'].GetTargets(), [])
+        advection['force_path'] = '/World/missing'
+        with self.assertRaises(AuthoringError): author(self.stage, 'advection', advection)
+        force['amplitude'] = -1
+        with self.assertRaises(AuthoringError): author(self.stage, 'force', force)
 
     def test_wisp_spline_flow_offset_is_authored_and_checked(self):
         from physvfx_houdini.spline_channels import default_guides

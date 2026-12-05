@@ -132,7 +132,7 @@ class LivePreview:
             self.viewer_gamma = gamma
 
     def _start_job(self, values):
-        from .nodes import _render_programs, _renderer_environment
+        from .nodes import _render_programs, _renderer_environment, _level_set_args
         gamma = float(values.get('display_gamma', 1.0))
         if not math.isfinite(gamma) or gamma <= 0:
             raise ValueError('Viewer Gamma must be finite and greater than zero')
@@ -156,6 +156,7 @@ class LivePreview:
                    '--preview-image', str(preview), '--live-preview',
                    '--live-resolution-scale', str(resolution), '--live-step-multiplier', str(steps),
                    '--live-voxel-multiplier', str(voxel), '--live-dot-fraction', str(dots)]
+        command += _level_set_args(values)
         try:
             process = subprocess.Popen(command, cwd=str(repo), env=_renderer_environment(repo),
                                        start_new_session=(os.name == 'posix'))

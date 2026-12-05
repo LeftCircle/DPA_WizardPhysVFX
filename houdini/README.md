@@ -17,6 +17,10 @@ export PYTHONPATH="$PWD/houdini/python${PYTHONPATH:+:$PYTHONPATH}"
 houdini
 ```
 
+-- NOTE -> might have to
+export PKG_CONFIG_PATH="$HOME/local/fftw-shared/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+
+
 The `&` preserves Houdini's default search paths when `HOUDINI_PATH` was not
 already set. The first path makes `toolbar/physvfx.shelf` discoverable; the
 second makes the module used by the shelf and nodes importable. Keep both paths
@@ -41,6 +45,33 @@ be used on a configured Python LOP if you want a local, shareable HDA; the
 `physvfx_houdini` Python module must still be installed wherever it cooks.
 
 ## An example workflow
+
+### Continuous advection emission
+
+Place a PhysVFX Wisp Spline (or another density/implicit source) upstream of
+PhysVFX Advection and set **Initial Density Prim Path** to the source prim,
+such as `/World/WispSpline`. On an existing Advection node, use **Refresh
+PhysVFX Parameters** after restarting Houdini. Enable **Continuous Emission**
+and adjust **Emission Rate**; the source contributes its density multiplied
+by this rate per simulated second. One default rate of 1 adds one source
+density over one simulated second. Each substep adds `rate * dt`, so changing
+the number of substeps does not by itself increase the emission rate.
+
+**Start With Source Density** defaults to on, starting with the existing source
+already present. Turn it off to begin empty and build a plume from emission.
+The source stays fixed in space while already emitted density and any varying
+source color are advected. New color is mixed by density; source regions inside
+the collider or outside the simulation bounds do not emit. Density accumulates
+without automatic dissipation. Use a small rate to keep smoke translucent.
+
+The advection cache stores velocity and characteristic maps; emission and color
+are replayed through those maps. Keep the source and emission parameters fixed
+through a frame-range render: each exported USD snapshot contains the current
+values, not the historical animated source at earlier substeps. A moving or
+animated wisp-spline source therefore needs further time-sampling support.
+Clear or rename a wisp's named stamp cache after changing the source, and rebuild
+any saved shadow-map cache after changing its density. Rebuild the Python
+extension after updating to provide `scale_density_values`.
 
 ### Wisp spline
 
@@ -163,6 +194,7 @@ unless it is represented by a separate prim. Operations can be chained.
 | **PhysVFX Render and View** | Passes the scene through; saves a composed USDA, runs the renderer in the background, then opens the image viewer. |
 | **PhysVFX Shadow Cache** | Targets an existing region, saves its per-light shadow maps on demand, and enables disk-cache loading. |
 | **PhysVFX Velocity** | Authors a selectable constant, vector Perlin, or USD OpenVDB velocity field for advection. |
+| **PhysVFX Force** | Authors constant and moving Perlin accelerations applied during advection. |
 | **PhysVFX Advection** | Replays the density and projected velocity from a start frame, with optional collision constraints and a gridded characteristic map. |
 | **PhysVFX Operation** | `union`, `intersection`, `cutout`, `add`, `subtract`, `pyro`, `noise_warp`, and `terrain_displace`. Authors `pbvfx:operation` and the ordered `pbvfx:inputs` relationship. Analytic operation fields are not clipped to operation bounds. |
 | **PhysVFX Camera** | Creates or edits a USD perspective Camera, authoring focal length, horizontal/vertical aperture, near/far clipping and zero aperture offsets. A toggleable green guide shows the near/far ray-distance boundaries. Place it with Houdini's transform tools. |
@@ -620,7 +652,52 @@ preview restarts its viewer for the new setting. Select an existing node and
 use **Refresh PhysVFX Parameters** to add the control. Rebuild dpa_imgviewer;
 custom viewers must support `--display-gamma` to use values other than 1.
 
+### Level-set ray-march acceleration
+
+Refresh an existing **PhysVFX Render and View** node's parameters and enable
+**Use Level Set Acceleration** to build a separate sampled occupancy grid at
+**Level Set Voxel Size**. The grid is converted to a narrow-band level set and
+used for ray acceleration; shading and shadow maps still use the original
+density. **Dilate Acceleration Density** expands the occupied grid by one
+voxel in all directions before conversion. It is enabled by default when
+acceleration is used and can be turned off to compare renders. The options
+work with single frames, frame ranges, progressive renders and live previews.
+These controls are passed to the renderer as command-line options rather than
+written into the USD. For a separately launched renderer, use
+`--level-set-acceleration --level-set-voxel-size 0.25` and optionally
+`--dilate-acceleration-density`.
+
+The acceleration grid is sampled: features smaller than its sampling spacing
+can be missed before dilation, and the existing level-set marcher uses
+approximate skipping. Use a sufficiently small voxel size and compare against
+an unaccelerated render when preserving fine density matters. A scene with no
+occupied acceleration samples falls back to unaccelerated rendering. Building
+the grid adds startup work and memory for each render.
+
 ### Advecting a PhysVFX field or USD volume
+
+Advection samples velocity and collision constraints and projects Fourier
+coefficients in parallel using TBB; characteristic-map stamping already uses
+TBB. The simulation substeps and collision projection iterations stay ordered.
+Custom velocity and collider field callbacks must support concurrent reads.
+
+When FFTW's `fftw3_threads` library is installed in the same library directory
+reported by `pkg-config fftw3`, CMake automatically enables threaded FFTs.
+The threaded library must be shared; static archives are not enabled
+automatically because they may not be built as position-independent code.
+The configure log says `PhysVFX threaded FFTW` when it is found; otherwise the
+FFTs remain serial while the TBB grid work stays parallel. Build FFTW with
+`--enable-shared --enable-threads` if needed, then configure PhysVFX again with
+`PKG_CONFIG_PATH` pointing at that installation. When switching FFTW
+installations, use a fresh CMake build directory or clear the cached
+`PBVFX_FFTW_THREADS_LIBRARY` and FFTW pkg-config entries.
+
+Threaded FFTs default to at most eight threads, limited by the current TBB
+arena; set `PHYSVFX_FFT_THREADS` to a positive integer (1–1024) before starting
+Houdini or the renderer to override it. This setting controls FFTW only; TBB
+continues to manage its own workers. For reproducible performance comparisons,
+test the same scene with 1, 2, 4, and 8 FFT threads. The CMake option
+`PBVFX_ENABLE_FFTW_THREADS=OFF` disables the threaded FFTW dependency.
 
 Use **PhysVFX Velocity** followed by **PhysVFX Advection** in a Solaris LOP
 network. These nodes author USD parameters; the PhysVFX renderer evaluates the
@@ -701,3 +778,34 @@ characteristic maps is approximate, with or without caching. In
 particular, the IGS method uses the existing rotation-only approximation, and
 clipping against a collision object can remove density. Increase substeps for
 fast motion, keep the bounds generous, and use coarser grid sizes for previews.
+
+### Adding an advection force
+
+Create a **PhysVFX Force** node upstream of **PhysVFX Advection** and set the
+advection node's **Force Prim Path** to the force prim path (for example
+`/World/Force`). Refresh an existing Advection node to add this parameter.
+Leave it blank to preserve the original behavior.
+
+Choose **Constant** to apply the world-space **Constant Acceleration**, or
+**Fractal Sum Perlin** to add noise acceleration to that constant. **Noise
+Acceleration** is the noise strength in stage units per second squared;
+**Frequency** is inverse stage units. **Noise Translation** sets the initial
+pattern position and **Noise Drift Velocity** moves it over simulated time in
+stage units per second. A zero drift makes the forcing pattern stationary; it
+is still applied on every substep. These controls are independent of the
+PhysVFX Velocity node, so the initial velocity can still come from a VDB.
+
+Each substep advances density and velocity using the current projected velocity,
+adds acceleration multiplied by that substep's duration, then projects the
+combined velocity and enforces the selected collision boundary. The force
+therefore affects motion on the following substep. Adding the impulse per
+substep keeps the amount of forcing tied to elapsed simulation time, rather
+than to the number of substeps. An optional advection cache includes force
+settings in its fingerprint and resumes the moving pattern at the correct step.
+
+Keep the force parameters static across a frame-range export: each USD snapshot
+currently stores its own parameter values, not the history of animated Houdini
+parameters. Use **Noise Drift Velocity** for time-varying noise in this workflow.
+The FFT velocity domain is periodic; Perlin patterns are not necessarily
+seamless at its boundaries. Custom force shaping, animated parameter histories,
+and imported VDB force fields are not yet supported.

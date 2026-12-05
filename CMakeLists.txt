@@ -24,6 +24,27 @@ find_package(CUDAToolkit REQUIRED)
 # ------------------------------------------------------------
 find_package(PkgConfig REQUIRED)
 pkg_check_modules(FFTW3 REQUIRED IMPORTED_TARGET fftw3)
+pkg_get_variable(PBVFX_FFTW_PKG_LIBDIR fftw3 libdir)
+option(PBVFX_ENABLE_FFTW_THREADS "Use FFTW's threaded library when available" ON)
+if(PBVFX_ENABLE_FFTW_THREADS)
+    # Search only the directories of the pkg-config FFTW installation. Mixing
+    # different FFTW installations can cause hard-to-diagnose runtime failures.
+    find_library(PBVFX_FFTW_THREADS_LIBRARY NAMES fftw3_threads
+        HINTS ${FFTW3_LIBRARY_DIRS} ${PBVFX_FFTW_PKG_LIBDIR} NO_DEFAULT_PATH)
+    if(PBVFX_FFTW_THREADS_LIBRARY MATCHES "\\.a$")
+        # An arbitrary static archive may lack PIC and fail when linking the
+        # physics_vfx Python extension. Use the serial library instead.
+        message(STATUS "PhysVFX: fftw3_threads is static; install the shared threaded library to enable threaded FFTs")
+        unset(PBVFX_FFTW_THREADS_LIBRARY CACHE)
+        set(PBVFX_FFTW_THREADS_LIBRARY "")
+    endif()
+    if(PBVFX_FFTW_THREADS_LIBRARY)
+        find_package(Threads REQUIRED)
+        message(STATUS "PhysVFX threaded FFTW: ${PBVFX_FFTW_THREADS_LIBRARY}")
+    else()
+        message(STATUS "PhysVFX: fftw3_threads not found beside fftw3; using serial FFTW")
+    endif()
+endif()
 
 # ------------------------------------------------------------
 # Options
@@ -113,6 +134,7 @@ list(PREPEND CMAKE_PREFIX_PATH
 # All my things!
 # ------------------------------------------------------------
 find_package(OpenVDB REQUIRED)
+find_package(TBB REQUIRED COMPONENTS tbb)
 find_package(Boost REQUIRED)
 
 file(GLOB_RECURSE PBVFX_SOURCES CONFIGURE_DEPENDS
@@ -154,8 +176,14 @@ target_link_libraries(pbvfx
         OpenVDB::openvdb
         Boost::headers
         CUDA::cudart
-        PkgConfig::FFTW3
+        TBB::tbb
 )
+
+if(PBVFX_ENABLE_FFTW_THREADS AND PBVFX_FFTW_THREADS_LIBRARY)
+    target_compile_definitions(pbvfx PRIVATE PBVFX_FFTW_THREADS=1)
+    target_link_libraries(pbvfx PUBLIC ${PBVFX_FFTW_THREADS_LIBRARY} Threads::Threads)
+endif()
+target_link_libraries(pbvfx PUBLIC PkgConfig::FFTW3)
 
 target_compile_definitions(pbvfx
     PUBLIC

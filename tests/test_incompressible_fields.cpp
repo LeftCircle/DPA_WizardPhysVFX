@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstddef>
 #include <vector>
+#include <tbb/global_control.h>
 
 #include "field_interface.h"
 #include "openvdb_helpers.h"
@@ -142,6 +143,37 @@ TEST_CASE("FFTW projects a periodic velocity field") {
                 REQUIRE(value.y() == Catch::Approx(expected_y).margin(1e-5));
                 REQUIRE(value.z() == Catch::Approx(0.0).margin(1e-5));
             }
+        }
+    }
+}
+
+TEST_CASE("parallel projection agrees with single-threaded projection and collision") {
+    constexpr int n = 24;
+    constexpr double h = 0.25;
+    const Vector origin(-3, -3, -3);
+    const auto velocity = funcfield<Vector>([](const Vector& p) {
+        return Vector(std::sin(p.x()) + 0.2 * p.y(),
+                      std::cos(p.z()) - 1.0, std::sin(p.y()));
+    });
+    const auto floor = funcfield<float>([](const Vector& p) {
+        return static_cast<float>(p.y() + 0.5);
+    });
+    for (const auto mode : {CollisionBoundaryMode::NoSlip, CollisionBoundaryMode::FreeSlip}) {
+        vspv serial, parallel;
+        {
+            tbb::global_control single(tbb::global_control::max_allowed_parallelism, 1);
+            serial = sample_project_and_wrap(velocity, origin, n, n, n, h, floor, 3, mode);
+        }
+        {
+            tbb::global_control multi(tbb::global_control::max_allowed_parallelism, 4);
+            parallel = sample_project_and_wrap(velocity, origin, n, n, n, h, floor, 3, mode);
+        }
+        for (int i = 0; i < n; ++i) for (int j = 0; j < n; ++j) for (int k = 0; k < n; ++k) {
+            const Vector p = origin + Vector(i*h, j*h, k*h);
+            const Vector a = serial->eval(p), b = parallel->eval(p);
+            REQUIRE(a.x() == Catch::Approx(b.x()).margin(1e-9));
+            REQUIRE(a.y() == Catch::Approx(b.y()).margin(1e-9));
+            REQUIRE(a.z() == Catch::Approx(b.z()).margin(1e-9));
         }
     }
 }

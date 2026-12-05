@@ -101,6 +101,9 @@ PYBIND11_MODULE(physics_vfx, module)
         .def_readwrite("width", &RenderSettings::width)
         .def_readwrite("height", &RenderSettings::height)
         .def_readwrite("near_dist", &RenderSettings::near_dist)
+        .def_readwrite("level_set_acceleration", &RenderSettings::level_set_acceleration)
+        .def_readwrite("dilate_acceleration_density", &RenderSettings::dilate_acceleration_density)
+        .def_readwrite("level_set_voxel_size", &RenderSettings::level_set_voxel_size)
         .def_readwrite("far_dist", &RenderSettings::far_dist)
         .def_readwrite("min_step", &RenderSettings::min_step)
         .def_readwrite("max_step", &RenderSettings::max_step)
@@ -247,6 +250,11 @@ PYBIND11_MODULE(physics_vfx, module)
         });
     }, py::arg("field"), py::arg("collision"), py::arg("bounds_min"), py::arg("bounds_max"),
        py::arg("is_density"));
+    module.def("scale_density_values", [](const vspf& density, float factor) -> vspf {
+        if (!density || !std::isfinite(factor) || factor < 0)
+            throw std::invalid_argument("density and a finite non-negative factor are required");
+        return density * make_constant<float>(factor);
+    }, py::arg("density"), py::arg("factor"));
 
     module.def("affine_transform_field", [](const vspf& field, const Vector& origin,
         const Vector& x_axis, const Vector& y_axis, const Vector& z_axis) {

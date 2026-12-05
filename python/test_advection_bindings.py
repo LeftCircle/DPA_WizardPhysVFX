@@ -6,6 +6,14 @@ import physics_vfx as fx
 
 
 class AdvectionBindingTests(unittest.TestCase):
+    def test_scale_density_values_changes_density_without_changing_coordinates(self):
+        sphere = fx.isf_sphere(fx.Vector(0, 0, 0), 1.0)
+        source = fx.negate(fx.mask(sphere))
+        scaled = fx.scale_density_values(source, 0.1)
+        self.assertAlmostEqual(scaled.eval(fx.Vector(0, 0, 0)), -0.1, places=6)
+        self.assertAlmostEqual(scaled.eval(fx.Vector(0.9, 0, 0)), -0.1, places=6)
+        self.assertEqual(scaled.eval(fx.Vector(2, 0, 0)), 0)
+        with self.assertRaises(ValueError): fx.scale_density_values(source, -1)
     def test_checkpoint_restores_periodic_velocity_and_map(self):
         origin = fx.Vector(-1, -1, -1)
         hi = fx.Vector(1, 1, 1)

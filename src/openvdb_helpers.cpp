@@ -4,6 +4,8 @@
 #include <fstream>
 #include <sstream>
 #include <stdexcept>
+#include <openvdb/tools/Morphology.h>
+#include <openvdb/tools/TopologyToLevelSet.h>
 
 namespace lux{
 
@@ -64,6 +66,29 @@ openvdb::FloatGrid::Ptr create_float_grid(float voxel_size, float default_val){
     grid->setGridClass(openvdb::GridClass::GRID_FOG_VOLUME);
     grid->setTransform(openvdb::math::Transform::createLinearTransform(voxel_size));
     return grid;
+}
+
+openvdb::FloatGrid::Ptr make_density_acceleration_levelset(
+    const vspf& density, const Vector& lo, const Vector& hi, float voxel_size, bool dilate) {
+    if (!density) throw std::invalid_argument("density is required for level-set acceleration");
+    validate_voxel_size(voxel_size);
+    // Sample into a separate occupancy grid: density is negative inside and
+    // normally exactly zero outside, so subtracting a constant from the fog
+    // density would incorrectly turn all of empty space into density.
+    const Vector padding(voxel_size, voxel_size, voxel_size);
+    const auto bounds = world_space_to_bounds(lo - padding, hi + padding, voxel_size);
+    auto occupancy = stamp_grid_parallel<float>(voxel_size, 0.0f,
+        [density](const Vector& p) { return density->eval(p); },
+        [](float value) { return value < 0.0f; }, bounds);
+    // No observed occupied samples: fall back to the unaccelerated marcher.
+    if (occupancy->activeVoxelCount() == 0) return {};
+    if (dilate) {
+        // Include all 26 neighbors; this expands by at least one voxel in
+        // each direction. Only topology is used to construct the level set.
+        openvdb::tools::dilateActiveValues(occupancy->tree(), 1,
+            openvdb::tools::NN_FACE_EDGE_VERTEX, openvdb::tools::PRESERVE_TILES);
+    }
+    return openvdb::tools::topologyToLevelSet(*occupancy, 3, 0, 0, 0);
 }
 
 // TODO this should be templated

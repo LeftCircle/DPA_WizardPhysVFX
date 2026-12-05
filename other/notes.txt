@@ -206,6 +206,20 @@ The first approach is preferable because it directly expresses the intended samp
 
 
 
+mkdir renumbered && (
+    frame=1
+
+    for file in physvfx_render8.[0-9][0-9][0-9][0-9].exr; do
+        [ -f "$file" ] || continue
+
+        printf -v new_name 'physvfx_render8.%04d.exr' "$frame"
+        cp -- "$file" "renumbered/$new_name" || break
+        ((frame++))
+    done
+)
+
+
+
 
 
 

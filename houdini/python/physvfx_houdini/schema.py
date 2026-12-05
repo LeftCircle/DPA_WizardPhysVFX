@@ -84,6 +84,24 @@ def spline_range_fields(channels):
 
 
 PARAMETERS = {
+    'force': (("Advection Force", (
+        P('path', 'Force Prim Path', 'string', '/World/Force'),
+        P('force_type', 'Force Type', 'menu', 'perlin',
+          'Constant acceleration, or constant acceleration plus moving fractal Perlin noise.',
+          choices=(('perlin', 'Fractal Sum Perlin'), ('constant', 'Constant'))),
+        P('acceleration', 'Constant Acceleration', 'vector', (0.0, 0.0, 0.0),
+          'World-space acceleration in stage units per second squared.'),
+        P('amplitude', 'Noise Acceleration', 'float', 1.0,
+          'Strength of the Perlin acceleration in stage units per second squared.'),
+        P('roughness', 'Roughness', 'float', 0.5),
+        P('octaves', 'Octaves', 'float', 3.0),
+        P('frequency', 'Frequency', 'float', 1.0, 'Inverse stage units.'),
+        P('frequency_jump', 'Frequency Jump', 'float', 2.0),
+        P('translation', 'Noise Translation', 'vector', (0.0, 0.0, 0.0),
+          'Initial world-space position of the noise pattern in stage units.'),
+        P('drift', 'Noise Drift Velocity', 'vector', (0.0, 0.0, 0.0),
+          'Moves the pattern at this many stage units per simulated second.'),
+    )),),
     'velocity': (("Initial Velocity", (
         P('path', 'Velocity Prim Path', 'string', '/World/Velocity'),
         P('velocity_type', 'Velocity Type', 'menu', 'perlin', choices=(('perlin', 'Fractal Sum Perlin'), ('constant', 'Constant'), ('vdb', 'USD Volume Velocity'))),
@@ -100,6 +118,7 @@ PARAMETERS = {
         P('path', 'Output Prim Path', 'string', '/World/Advection'),
         P('density_path', 'Initial Density Prim Path', 'string', '', 'PhysVFX field, operation, wisp, point noise, USD mesh or USD Volume with a density OpenVDB asset.'),
         P('velocity_path', 'Initial Velocity Prim Path', 'string', '/World/Velocity', 'Path authored by a PhysVFX Velocity node.'),
+        P('force_path', 'Force Prim Path', 'string', '', 'Optional PhysVFX Force prim applied at every simulation substep.'),
         P('collision_path', 'Collision Prim Path', 'string', '', 'Optional negative-inside PhysVFX field, operation, or USD fog volume.'),
         P('render_collider', 'Render Collision Field', 'toggle', False, 'Keep the collider as a separate rendered object; it must have finite bounds.'),
         P('boundary_mode', 'Collision Boundary', 'menu', 'free_slip', choices=(('free_slip', 'Free Slip'), ('no_slip', 'No Slip'))),
@@ -117,6 +136,13 @@ PARAMETERS = {
         P('velocity_voxel', 'Velocity Voxel Size', 'float', 0.1, 'World-space periodic FFT grid voxel size in stage units.'),
         P('override_cm_voxel', 'Override CM Voxel Size', 'toggle', False),
         P('cm_voxel', 'CM Voxel Size', 'float', 0.025, 'When override is off the selected density voxel size is used.'),
+    )), ("Density Source", (
+        P('continuous_emission', 'Continuous Emission', 'toggle', False,
+          'Continuously inject the selected initial density field during the simulation.'),
+        P('emission_rate', 'Emission Rate', 'float', 1.0,
+          'Source density added per simulated second. Applied once per substep, scaled by its duration.'),
+        P('start_with_source', 'Start With Source Density', 'toggle', True,
+          'When disabled, the simulation begins empty and builds density from emission.'),
     )), ("Advection Cache", (
         P('use_advection_cache', 'Use Advection Cache', 'toggle', False,
           'Save simulation steps and reuse them on later renders.'),
@@ -182,6 +208,12 @@ PARAMETERS = {
         P("render_stamp_dir", "Stamp Cache Directory", "string", "cache"),
         P("progressive_preview", "Progressive Preview", "toggle", False,
           "Show ten progressively denser full-size passes in one updating viewer."),
+        P("level_set_acceleration", "Use Level Set Acceleration", "toggle", False,
+          "Build a sampled level set to accelerate the ray march."),
+        P("level_set_voxel_size", "Level Set Voxel Size", "float", 0.25,
+          "World-space voxel size in stage units for the acceleration grid."),
+        P("dilate_acceleration_density", "Dilate Acceleration Density", "toggle", True,
+          "Expand the separate sampled acceleration density by one level-set voxel in every direction."),
         P("render_view", "Render and View", "button", None,
           "Save the stage, render in the background and open the resulting image."),
     )), ("Frame Range", (

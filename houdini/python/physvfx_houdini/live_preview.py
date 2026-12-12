@@ -132,7 +132,7 @@ class LivePreview:
             self.viewer_gamma = gamma
 
     def _start_job(self, values):
-        from .nodes import _render_programs, _renderer_environment, _level_set_args
+        from .nodes import _render_programs, _renderer_environment, _level_set_args, _frame_snapshot
         gamma = float(values.get('display_gamma', 1.0))
         if not math.isfinite(gamma) or gamma <= 0:
             raise ValueError('Viewer Gamma must be finite and greater than zero')
@@ -148,7 +148,7 @@ class LivePreview:
         self.snapshotting = True
         try:
             stage = self.node.stage()
-            if stage is None or not stage.Flatten().Export(str(usd)):
+            if stage is None or not _frame_snapshot(stage, self.hou.frame(), disable_shadow_cache=False).Export(str(usd)):
                 raise RuntimeError('Could not export the composed Solaris stage')
         finally:
             self.snapshotting = False

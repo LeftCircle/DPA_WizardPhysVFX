@@ -108,10 +108,13 @@ class LivePreviewTests(unittest.TestCase):
                       'live_voxel_multiplier': 2, 'live_dot_fraction': .25, 'live_delay': 0}
             with patch('physvfx_houdini.nodes.read_values', return_value=values), \
                  patch('physvfx_houdini.nodes._render_programs', return_value=(sys.executable, script, folder, viewer)), \
-                 patch('physvfx_houdini.nodes._renderer_environment', return_value=os.environ.copy()):
+                 patch('physvfx_houdini.nodes._renderer_environment', return_value=os.environ.copy()), \
+                 patch('physvfx_houdini.nodes._frame_snapshot', side_effect=lambda s, f, **kw: s.Flatten()) as snapshot:
                 session = live_preview.LivePreview(render, hou)
                 try:
                     self.pump(session, lambda: session.image.exists() and session.viewer is not None)
+                    self.assertEqual(snapshot.call_args.args[1], 1)
+                    self.assertEqual(snapshot.call_args.kwargs, {'disable_shadow_cache': False})
                     self.assertEqual(session.image.read_text(), 'first:preview')
                     old = session.job['process']
                     viewer_pid = session.viewer.pid

@@ -494,7 +494,7 @@ def _numbered_paths(node, parm_name, frames):
     return paths
 
 
-def _frame_snapshot(stage, frame):
+def _frame_snapshot(stage, frame, disable_shadow_cache=True):
     """Materialize the current frame as USD defaults for the existing renderer."""
     from pxr import Usd
     layer = stage.Flatten()
@@ -509,9 +509,10 @@ def _frame_snapshot(stage, frame):
                 if value is None or not attr.Set(value, Usd.TimeCode.Default()):
                     raise RuntimeError(f'Cannot snapshot {attr.GetPath()} at frame {frame}')
         # Cached maps describe one scene, not an animated sequence.
-        shadow = prim.GetAttribute('pbvfx:shadowCacheLoad')
-        if shadow and not shadow.Set(False, Usd.TimeCode.Default()):
-            raise RuntimeError(f'Cannot disable shadow cache on {prim.GetPath()}')
+        if disable_shadow_cache:
+            shadow = prim.GetAttribute('pbvfx:shadowCacheLoad')
+            if shadow and not shadow.Set(False, Usd.TimeCode.Default()):
+                raise RuntimeError(f'Cannot disable shadow cache on {prim.GetPath()}')
     return layer
 
 
@@ -618,7 +619,7 @@ def render_and_view(node):
         fd, temp_path = tempfile.mkstemp(prefix='.physvfx_', suffix='.usda', dir=str(usd.parent))
         os.close(fd)
         try:
-            if not stage.Flatten().Export(temp_path):
+            if not _frame_snapshot(stage, hou.frame(), disable_shadow_cache=False).Export(temp_path):
                 raise hou.OperationFailed('Could not export the composed USD stage.')
             os.replace(temp_path, usd)
         finally:

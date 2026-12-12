@@ -2,6 +2,7 @@
 import unittest
 import tempfile
 import json
+import pickle
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -118,6 +119,180 @@ class AdvectionSceneTests(unittest.TestCase):
             self.assertEqual(len(self.projects), 3)
             self.assertEqual(first.field, repeated.field)
             self.assertEqual(first.color_field, repeated.color_field)
+
+    def test_stamped_density_checkpoints_resume_and_recover(self):
+        fx = self.module.fx
+        fx.world_space_to_bounds = lambda lo, hi, voxel: ('bounds', voxel)
+        stamps = []
+        def stamp_density(voxel, background, field, bounds, negative_only):
+            stamps.append(field)
+            return ('density_grid', field)
+        fx.stamp_grid_parallel = stamp_density
+        fx.stamp_color_to_grid = lambda color, bounds, voxel: ('color_grid', color)
+        fx.make_advection_map_grid = lambda *args: list(fx.make_stamped_advection_map(*args))
+        fx.advection_map_from_grid = lambda grid: tuple(grid)
+        def save_json(value, filename): Path(filename).write_text(json.dumps(value))
+        fx.save_advection_map_grid = save_json
+        fx.load_named_vector_grid = lambda filename, name: json.loads(Path(filename).read_text())
+        fx.save_advection_velocity = lambda value, origin, nx, ny, nz, vs, filename: save_json(value, filename)
+        fx.load_advection_velocity = lambda origin, nx, ny, nz, vs, filename: json.loads(Path(filename).read_text())
+        fx.save_wisp_grids = lambda d, c, f: Path(f).write_bytes(pickle.dumps((d, c)))
+        fx.load_wisp_grids = lambda f: pickle.loads(Path(f).read_bytes())
+        fx.save_to_disk = lambda d, f: Path(f).write_bytes(pickle.dumps(d))
+        fx.load_float_grid = lambda f: pickle.loads(Path(f).read_bytes())
+        with tempfile.TemporaryDirectory() as tmp, patch.object(self.module, '_advection_cache_key', return_value='test'), \
+             patch.object(self.module, '_advection_density_cache_key', return_value='density') as density_key:
+            self.prim.values.update({'pbvfx:advectionCacheEnabled': True, 'pbvfx:advectionCacheDirectory': tmp,
+                                     'pbvfx:advectionStampDensity': True})
+            first = self.module._run_advection(self.stage, self.prim, self.source, None, self.settings, 1.0, None)
+            repeated = self.module._run_advection(self.stage, self.prim, self.source, None, self.settings, 1.0, None)
+            self.assertEqual(len(self.projects), 3)
+            self.assertEqual(len(stamps), 2)
+            self.assertEqual(first.field, repeated.field)
+            self.assertEqual(first.color_field, repeated.color_field)
+            self.prim.values['pbvfx:advectionFrame'] = 4
+            third = self.module._run_advection(self.stage, self.prim, self.source, None, self.settings, 1.0, None)
+            self.assertEqual((len(self.projects), len(stamps)), (4, 3))
+            self.prim.values['pbvfx:advectionFrame'] = 2
+            self.module._run_advection(self.stage, self.prim, self.source, None, self.settings, 1.0, None)
+            self.assertEqual((len(self.projects), len(stamps)), (4, 3))
+            self.prim.values['pbvfx:advectionFrame'] = 4
+            next(Path(tmp).rglob('density_00000003.vdb')).write_bytes(b'corrupted')
+            recovered = self.module._run_advection(self.stage, self.prim, self.source, None, self.settings, 1.0, None)
+            self.assertEqual((len(self.projects), len(stamps)), (4, 4))
+            self.assertEqual(third.field, recovered.field)
+            self.assertEqual(third.color_field, recovered.color_field)
+            density_key.return_value = 'changed-source'
+            changed = self.module._run_advection(self.stage, self.prim, self.source, None, self.settings, 1.0, None)
+            self.assertEqual((len(self.projects), len(stamps)), (4, 7))
+            self.assertEqual(third.field, changed.field)
+
+    def test_density_cache_key_tracks_source_and_emission(self):
+        class KeyAttr:
+            def __init__(self, name, value): self.name, self.value = name, value
+            def GetName(self): return self.name
+            def HasAuthoredValueOpinion(self): return True
+            def HasMetadata(self, name): return False
+            def Get(self): return self.value
+        class KeyPrim(Prim):
+            def GetTypeName(self): return 'Xform'
+            def GetAttributes(self): return [KeyAttr(k, v) for k, v in self.values.items()]
+            def GetRelationships(self): return []
+            def GetChildren(self): return []
+        point_source = KeyPrim(None, '/density', {'pbvfx:wispDensity': 1.0, 'points': [1, 2, 3]})
+        self.stage.GetPrimAtPath = lambda p: point_source if str(p) == '/density' else None
+        args = dict(voxel=0.2, continuous=True, emission_rate=1.0, start_with_source=True)
+        def key():
+            return self.module._advection_density_cache_key(self.stage, self.prim, self.source,
+                                                             self.settings, None, None, args)
+        original = key()
+        point_source.values['points'][1] = 42
+        self.assertNotEqual(original, key())
+        point_source.values['points'][1] = 2
+        self.assertEqual(original, key())
+        args['emission_rate'] = 2.0
+        self.assertNotEqual(original, key())
+        args['emission_rate'] = 1.0
+        with tempfile.TemporaryDirectory() as tmp:
+            source_file = Path(tmp) / 'source.vdb'
+            source_file.write_bytes(b'first version')
+            fake_cache = SimpleNamespace(path_for=lambda prim: source_file)
+            def disk_key():
+                return self.module._advection_density_cache_key(self.stage, self.prim, self.source,
+                                                                 self.settings, None, fake_cache, args)
+            before = disk_key()
+            source_file.write_bytes(b'changed version')
+            self.assertNotEqual(before, disk_key())
+
+    def test_uniform_density_checkpoint_with_emission(self):
+        fx = self.module.fx
+        fx.clip_advection_field = lambda field, *args: field
+        fx.make_warp_field = lambda field, cm: field
+        fx.make_constant = lambda value: value
+        fx.scale_density_values = lambda field, factor: field * factor
+        fx.add = lambda a, b: a + b
+        fx.world_space_to_bounds = lambda *args: 'bounds'
+        fx.make_grid_field = lambda grid: grid
+        stamps = []
+        fx.stamp_grid_parallel = lambda voxel, bg, field, bounds, negative: stamps.append(field) or field
+        fx.make_advection_map_grid = lambda *args: list(fx.make_stamped_advection_map(*args))
+        fx.advection_map_from_grid = lambda grid: tuple(grid)
+        def save(value, filename): Path(filename).write_bytes(pickle.dumps(value))
+        def load(filename): return pickle.loads(Path(filename).read_bytes())
+        fx.save_advection_map_grid = save
+        fx.load_named_vector_grid = lambda filename, name: load(filename)
+        fx.save_advection_velocity = lambda value, origin, nx, ny, nz, voxel, filename: save(value, filename)
+        fx.load_advection_velocity = lambda origin, nx, ny, nz, voxel, filename: load(filename)
+        fx.save_to_disk = save
+        fx.load_float_grid = load
+        source = self.module.SceneObject('/density', 'wisp', -2.0, 'pink', (1, .2, .5),
+                                         is_density=True, color_field='pink', color_is_uniform=True)
+        with tempfile.TemporaryDirectory() as tmp, patch.object(self.module, '_advection_cache_key', return_value='map'), \
+             patch.object(self.module, '_advection_density_cache_key', side_effect=lambda *a: json.dumps(a[-1], sort_keys=True)):
+            self.prim.values.update({'pbvfx:advectionCacheEnabled': True, 'pbvfx:advectionCacheDirectory': tmp,
+                                     'pbvfx:advectionStampDensity': True, 'pbvfx:advectionContinuousEmission': True,
+                                     'pbvfx:advectionEmissionRate': 1.0, 'pbvfx:advectionStartWithSource': False})
+            first = self.module._run_advection(self.stage, self.prim, source, None, self.settings, 1, None)
+            repeated = self.module._run_advection(self.stage, self.prim, source, None, self.settings, 1, None)
+            self.assertAlmostEqual(first.field, -2 / 12)
+            self.assertEqual(first.field, repeated.field)
+            self.assertEqual(repeated.color_field, 'pink')
+            self.assertEqual(len(stamps), 2)
+            self.prim.values['pbvfx:advectionEmissionRate'] = 2.0
+            changed = self.module._run_advection(self.stage, self.prim, source, None, self.settings, 1, None)
+            self.assertAlmostEqual(changed.field, -4 / 12)
+            self.assertEqual(len(stamps), 4)
+            self.assertEqual(len(self.projects), 3)
+
+    def test_density_stamp_after_each_emission_and_color_step(self):
+        fx = self.module.fx
+        fx.clip_advection_field = lambda field, *args: field
+        fx.make_warp_field = lambda field, cm: field
+        fx.make_constant = lambda value: value
+        fx.scale_density_values = lambda field, factor: field * factor
+        fx.add = lambda a, b: a + b
+        fx.make_density_weighted_color_field = lambda fields, colors: ('mix', fields, colors)
+        fx.world_space_to_bounds = lambda lo, hi, voxel: ('bounds', voxel)
+        density_stamps, color_stamps = [], []
+        def stamp_density(voxel, bg, field, bounds, negative_only):
+            density_stamps.append((voxel, bg, field, bounds, negative_only))
+            return field
+        def stamp_color(field, bounds, voxel):
+            color_stamps.append((field, bounds, voxel))
+            return field
+        fx.stamp_grid_parallel = stamp_density
+        fx.stamp_color_to_grid = stamp_color
+        fx.make_grid_field = lambda grid: grid
+        source = self.module.SceneObject('/density', 'wisp', -2.0, 'pink', (1, .2, .5),
+                                         is_density=True, color_field='color0', color_is_uniform=False)
+        self.prim.values.update({'pbvfx:advectionFrame': 2, 'pbvfx:advectionSubsteps': 2,
+                                 'pbvfx:advectionStampDensity': True, 'pbvfx:advectionDensityVoxel': 0.15,
+                                 'pbvfx:advectionContinuousEmission': True, 'pbvfx:advectionEmissionRate': 1.0,
+                                 'pbvfx:advectionStartWithSource': False})
+        result = self.module._run_advection(self.stage, self.prim, source, None, self.settings, 1.0, None)
+        self.assertEqual(len(density_stamps), 2)
+        self.assertEqual(len(color_stamps), 2)
+        self.assertAlmostEqual(density_stamps[0][2], -2 / 48)
+        self.assertAlmostEqual(density_stamps[1][2], -2 / 24)
+        self.assertTrue(all(x[0] == 0.15 and x[-1] for x in density_stamps))
+        self.assertEqual(color_stamps[0][0][0], 'mix')
+        self.assertAlmostEqual(result.field, -2 / 24)
+        self.assertTrue(result.is_density)
+        self.assertEqual(result.density_voxel_size, 0.15)
+
+    def test_stamp_converts_implicit_source_once_without_emission(self):
+        fx = self.module.fx
+        self.source.is_density = False
+        fx.world_space_to_bounds = lambda lo, hi, voxel: ('bounds', voxel)
+        fx.stamp_grid_parallel = lambda voxel, bg, field, bounds, negative_only: ('stamped', field)
+        fx.stamp_color_to_grid = lambda field, bounds, voxel: ('color_stamp', field)
+        self.prim.values.update({'pbvfx:advectionFrame': 2, 'pbvfx:advectionStampDensity': True})
+        result = self.module._run_advection(self.stage, self.prim, self.source, None, self.settings, 1, None)
+        self.assertTrue(result.is_density)
+        self.assertEqual(result.density_voxel_size, 0.2)
+        self.assertEqual(result.field[0], 'clip')
+        self.assertIn("('negate', ('mask', 'density0'))", repr(result.field))
+        self.assertIn('color_stamp', repr(result.color_field))
 
     def test_start_frame_and_explicit_cm_override(self):
         self.prim.values['pbvfx:advectionFrame'] = 1

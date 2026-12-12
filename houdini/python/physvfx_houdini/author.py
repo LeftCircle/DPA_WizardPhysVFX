@@ -533,6 +533,11 @@ def author_advection(stage, v):
     _attr(prim, 'advectionContinuousEmission', 'Bool', bool(v.get('continuous_emission', False)))
     _attr(prim, 'advectionStartWithSource', 'Bool', bool(v.get('start_with_source', True)))
     _float(prim, 'advectionEmissionRate', emission_rate)
+    stamp_density = bool(v.get('stamp_advected_density', False))
+    density_voxel = (_positive(v.get('advected_density_voxel', 0.025), 'Advected density voxel size')
+                     if stamp_density and v.get('override_advected_density_voxel', False) else 0.0)
+    _attr(prim, 'advectionStampDensity', 'Bool', stamp_density)
+    _float(prim, 'advectionDensityVoxel', density_voxel)
     cache_enabled = bool(v.get('use_advection_cache', False))
     cache_dir = str(v.get('advection_cache_dir', '')).strip()
     if cache_enabled and not cache_dir:

@@ -143,6 +143,11 @@ PARAMETERS = {
           'Source density added per simulated second. Applied once per substep, scaled by its duration.'),
         P('start_with_source', 'Start With Source Density', 'toggle', True,
           'When disabled, the simulation begins empty and builds density from emission.'),
+        P('stamp_advected_density', 'Stamp Density Each Substep', 'toggle', False,
+          'Sample advected density and varying color into grids after each substep.'),
+        P('override_advected_density_voxel', 'Override Advected Density Voxel Size', 'toggle', False),
+        P('advected_density_voxel', 'Advected Density Voxel Size', 'float', 0.025,
+          'World-space voxel size. When override is off, use the source density voxel size.'),
     )), ("Advection Cache", (
         P('use_advection_cache', 'Use Advection Cache', 'toggle', False,
           'Save simulation steps and reuse them on later renders.'),

@@ -1158,6 +1158,79 @@ def _advection_cache_key(stage, prim, settings):
     return digest.hexdigest()
 
 
+def _advection_density_cache_key(stage, prim, source, settings, preview, stamp_cache, params):
+    """Fingerprint the evaluated source independently from the velocity maps."""
+    digest = hashlib.sha256()
+    def feed(value):
+        data = str(value).encode('utf-8')
+        digest.update(len(data).to_bytes(8, 'little'))
+        digest.update(data)
+    def file_hash(filename):
+        with open(filename, 'rb') as stream:
+            for chunk in iter(lambda: stream.read(1024 * 1024), b''):
+                digest.update(chunk)
+    def value_hash(value):
+        if hasattr(value, 'path') and hasattr(value, 'resolvedPath'):
+            feed(repr(value))
+            if value.path:
+                filename = value.resolvedPath
+                if not filename:
+                    root = stage.GetRootLayer().realPath
+                    filename = os.path.join(os.path.dirname(root), value.path) if root else value.path
+                if not os.path.isfile(filename):
+                    raise ValueError(f'{prim.GetPath()}: cannot fingerprint referenced asset {filename}')
+                file_hash(filename)
+        elif type(value).__module__.startswith('pxr.Vt') or isinstance(value, (list, tuple)):
+            feed(len(value))
+            for element in value:
+                value_hash(element)
+        else:
+            feed(repr(value))
+    feed('physvfx-advected-density-v1')
+    feed(sys.byteorder)
+    feed(json.dumps(params, sort_keys=True))
+    feed((source.kind, source.is_density, source.color_is_uniform, source.rgb,
+          source.density_voxel_size, source.bounds_min, source.bounds_max))
+    feed((settings.density_voxel_size, getattr(settings, 'color_voxel_size', None)))
+    if preview:
+        feed((preview.voxel_multiplier, preview.dot_fraction))
+    xforms = UsdGeom.XformCache(Usd.TimeCode.Default())
+    visited = set()
+    def visit(path):
+        path = str(path)
+        if path in visited:
+            return
+        visited.add(path)
+        item = stage.GetPrimAtPath(path)
+        if not item:
+            raise ValueError(f'{prim.GetPath()}: density cache input {path} does not exist')
+        feed(path)
+        feed(item.GetTypeName())
+        feed(xforms.GetLocalToWorldTransform(item))
+        for attr in sorted(item.GetAttributes(), key=lambda a: a.GetName()):
+            if not attr.HasAuthoredValueOpinion():
+                continue
+            feed(attr.GetName())
+            if attr.HasMetadata('interpolation'):
+                feed(attr.GetMetadata('interpolation'))
+            value_hash(attr.Get())
+        if stamp_cache:
+            filename = stamp_cache.path_for(item)
+            if filename is not None and filename.is_file():
+                feed('source-stamp-cache')
+                file_hash(filename)
+        for rel in sorted(item.GetRelationships(), key=lambda r: r.GetName()):
+            feed(rel.GetName())
+            for target in sorted(str(t) for t in rel.GetTargets()):
+                feed(target)
+                visit(target.split('.')[0])
+        for child in sorted(item.GetChildren(), key=lambda c: str(c.GetPath())):
+            if not _custom(child, 'preview', False):
+                visit(child.GetPath())
+    visit(source.path)
+    return digest.hexdigest()
+
+
 @contextmanager
 def _advection_cache_lock(directory):
     # Workers rendering a sequence may overlap; serialize readers/writers for
@@ -1196,6 +1269,59 @@ def _advection_read_step(directory, step):
         return None
 
 
+def _density_checkpoint_paths(directory, step):
+    prefix = os.path.join(directory, f'density_{step:08d}')
+    return prefix + '.vdb', prefix + '.complete'
+
+
+def _read_density_checkpoint(directory, step, has_varying_color):
+    filename, marker = _density_checkpoint_paths(directory, step)
+    if not os.path.isfile(filename) or not os.path.isfile(marker):
+        return None
+    try:
+        with open(marker, 'r', encoding='utf-8') as f:
+            metadata = json.load(f)
+        if metadata['varying_color'] != has_varying_color:
+            return None
+        digest = hashlib.sha256()
+        with open(filename, 'rb') as f:
+            for chunk in iter(lambda: f.read(1024 * 1024), b''):
+                digest.update(chunk)
+        if digest.hexdigest() != metadata['sha256']:
+            return None
+        if has_varying_color:
+            return fx.load_wisp_grids(filename)
+        return (fx.load_float_grid(filename), None)
+    except (OSError, ValueError, KeyError, TypeError, RuntimeError):
+        return None
+
+
+def _save_density_checkpoint(directory, step, density_grid, color_grid):
+    os.makedirs(directory, exist_ok=True)
+    filename, marker = _density_checkpoint_paths(directory, step)
+    suffix = '.tmp-' + uuid.uuid4().hex
+    temp_file, temp_marker = filename + suffix, marker + suffix
+    try:
+        if color_grid is None:
+            fx.save_to_disk(density_grid, temp_file)
+        else:
+            fx.save_wisp_grids(density_grid, color_grid, temp_file)
+        digest = hashlib.sha256()
+        with open(temp_file, 'rb') as f:
+            for chunk in iter(lambda: f.read(1024 * 1024), b''):
+                digest.update(chunk)
+        with open(temp_marker, 'w', encoding='utf-8') as f:
+            json.dump({'sha256': digest.hexdigest(), 'varying_color': color_grid is not None}, f)
+        if os.path.exists(marker):
+            os.unlink(marker)
+        os.replace(temp_file, filename)
+        os.replace(temp_marker, marker)
+    finally:
+        for item in (temp_file, temp_marker):
+            if os.path.exists(item):
+                os.unlink(item)
+
+
 def _advection_save_step(directory, step, grid, velocity, lower, dims, voxel):
     mapfile, velocityfile, marker = _advection_step_paths(directory, step)
     suffix = '.tmp-' + uuid.uuid4().hex
@@ -1224,7 +1350,7 @@ def _advection_save_step(directory, step, grid, velocity, lower, dims, voxel):
                 os.unlink(filename)
 
 
-def _run_advection(stage, prim, source, collider, settings, scale, preview):
+def _run_advection(stage, prim, source, collider, settings, scale, preview, stamp_cache=None):
     path = str(prim.GetPath())
     lo = _vec(_custom(prim, 'advectionBoundsMin', (-2, -2, -2)), scale)
     hi = _vec(_custom(prim, 'advectionBoundsMax', (2, 2, 2)), scale)
@@ -1258,15 +1384,21 @@ def _run_advection(stage, prim, source, collider, settings, scale, preview):
     continuous = bool(_custom(prim, 'advectionContinuousEmission', False))
     emission_rate = _positive(_custom(prim, 'advectionEmissionRate', 1.0), 'emission rate', allow_zero=True)
     start_with_source = bool(_custom(prim, 'advectionStartWithSource', True))
+    stamp_density = bool(_custom(prim, 'advectionStampDensity', False))
+    density_override = _positive(_custom(prim, 'advectionDensityVoxel', 0.0),
+                                 'advected density voxel size', allow_zero=True)
+    density_voxel = density_override * scale if density_override else source_voxel
+    density_bounds = fx.world_space_to_bounds(lower, upper, density_voxel) if stamp_density else None
     # A signed implicit field must become negative fog density before it can
     # be added; re-masking an already accumulated density would erase strength.
-    result_is_density = source.is_density or continuous
+    result_is_density = source.is_density or continuous or stamp_density
     emitter = None
-    if continuous:
+    if continuous or stamp_density:
         source_density = source.field if source.is_density else fx.negate(fx.mask(source.field))
         emitter = fx.clip_advection_field(source_density, collision, lower, upper, True)
-        field = emitter if start_with_source else fx.make_constant(0.0)
-        emitted = fx.scale_density_values(emitter, emission_rate * dt)
+        field = emitter if not continuous or start_with_source else fx.make_constant(0.0)
+        if continuous:
+            emitted = fx.scale_density_values(emitter, emission_rate * dt)
     else:
         field = fx.clip_advection_field(source.field, collision, lower, upper, source.is_density)
     color = source.color_field
@@ -1282,11 +1414,45 @@ def _run_advection(stage, prim, source, collider, settings, scale, preview):
             if color is not None and not source.color_is_uniform:
                 color = fx.make_density_weighted_color_field([field, emitted], [color, source.color_field])
             field = fx.add(field, emitted)
+        if stamp_density:
+            # Materialize after emission, so each sample includes all density
+            # and color added during this substep. Zero is empty fog density.
+            with _timed(f'Stamp advected density {path}'):
+                density_grid = fx.stamp_grid_parallel(density_voxel, 0.0, field, density_bounds, True)
+                color_grid = None
+                if color is not None and not source.color_is_uniform:
+                    color_grid = fx.stamp_color_to_grid(color, density_bounds, density_voxel)
+                    color = fx.make_grid_field(color_grid)
+                field = fx.clip_advection_field(fx.make_grid_field(density_grid), collision, lower, upper, True)
+            return density_grid, color_grid
+        return None
 
-    def simulate(directory=None):
+    def simulate(directory=None, density_directory=None):
+        nonlocal field, color
         cached = 0
         velocity = None
-        if directory:
+        if density_directory:
+            # A complete density+velocity pair is a full restart state; earlier
+            # maps and stamps do not need to be read or evaluated.
+            varying = color is not None and not source.color_is_uniform
+            for step in range(count, 0, -1):
+                grids = _read_density_checkpoint(density_directory, step, varying)
+                if grids is None:
+                    continue
+                files = _advection_read_step(directory, step)
+                if files is None:
+                    continue
+                try:
+                    velocity = fx.load_advection_velocity(lower, *dims, voxel, files[1])
+                except (OSError, ValueError, RuntimeError):
+                    continue
+                field = fx.clip_advection_field(fx.make_grid_field(grids[0]), collision, lower, upper, True)
+                if varying:
+                    color = fx.make_grid_field(grids[1])
+                cached = step
+                _progress(f'Advection density cache hit for {path}: resumed at step {cached}/{count}')
+                break
+        elif directory:
             # Rebuild the field from the exact stored map chain. The final
             # velocity checkpoint alone is sufficient to resume simulation.
             for step in range(1, count + 1):
@@ -1300,18 +1466,29 @@ def _run_advection(stage, prim, source, collider, settings, scale, preview):
             if cached:
                 velocity = fx.load_advection_velocity(lower, *dims, voxel, velocityfile)
                 _progress(f'Advection cache hit for {path}: reused {cached}/{count} steps')
-        if velocity is None:
+        if velocity is None and not (density_directory and count > 0):
             with _timed(f'Project initial velocity {path}'):
                 velocity = fx.project_advection_velocity(_initial_advection_velocity(stage, prim, scale), lower, *dims,
                                                           voxel, collision, iterations, modes[boundary])
         for step in range(cached, count):
           with _timed(f'Advection {path} step {step + 1}/{count}'):
+            files = _advection_read_step(directory, step + 1) if density_directory else None
+            if files is not None:
+                cm = fx.advection_map_from_grid(fx.load_named_vector_grid(files[0], 'advection_map'))
+                density_grids = apply_map(cm)
+                velocity = fx.load_advection_velocity(lower, *dims, voxel, files[1])
+                _save_density_checkpoint(density_directory, step + 1, *density_grids)
+                continue
+            if velocity is None:
+                with _timed(f'Project initial velocity {path}'):
+                    velocity = fx.project_advection_velocity(_initial_advection_velocity(stage, prim, scale), lower, *dims,
+                                                              voxel, collision, iterations, modes[boundary])
             if directory:
                 grid = fx.make_advection_map_grid(velocity, dt, igs_steps, lower, upper, cm_voxel)
                 cm = fx.advection_map_from_grid(grid)
             else:
                 cm = fx.make_stamped_advection_map(velocity, dt, igs_steps, lower, upper, cm_voxel)
-            apply_map(cm)
+            density_grids = apply_map(cm)
             advected_velocity = fx.make_warp_field(velocity, cm)
             if force is not None:
                 # Add the acceleration impulse once per substep, then project
@@ -1325,6 +1502,8 @@ def _run_advection(stage, prim, source, collider, settings, scale, preview):
                 # Continue with exactly the same reconstruction used on resume.
                 velocity = fx.load_advection_velocity(lower, *dims, voxel,
                                                       _advection_step_paths(directory, step + 1)[1])
+                if density_directory:
+                    _save_density_checkpoint(density_directory, step + 1, *density_grids)
 
     if bool(_custom(prim, 'advectionCacheEnabled', False)):
         root = str(_custom(prim, 'advectionCacheDirectory', '')).strip()
@@ -1337,13 +1516,20 @@ def _run_advection(stage, prim, source, collider, settings, scale, preview):
         key = _advection_cache_key(stage, prim, params)
         node_key = hashlib.sha256(path.encode('utf-8')).hexdigest()[:16]
         directory = os.path.join(os.path.abspath(os.path.expanduser(root)), node_key, key)
+        density_directory = None
+        if stamp_density:
+            density_params = dict(voxel=density_voxel, continuous=continuous,
+                                  emission_rate=emission_rate, start_with_source=start_with_source)
+            density_key = _advection_density_cache_key(stage, prim, source, settings, preview,
+                                                       stamp_cache, density_params)
+            density_directory = os.path.join(directory, 'density', density_key)
         with _advection_cache_lock(directory):
-            simulate(directory)
+            simulate(directory, density_directory)
     else:
         simulate()
     return SceneObject(path, 'advect', field, source.color, source.rgb, bounds_min=lo, bounds_max=hi,
                        is_density=result_is_density, color_field=color, color_is_uniform=source.color_is_uniform,
-                       density_voxel_size=source_voxel)
+                       density_voxel_size=density_voxel if stamp_density else source_voxel)
 
 
 def get_scene_objects(stage, settings, volume_meters_per_unit=1.0, cache_dir="cache", preview=None, static_cache_dir=None):
@@ -1428,7 +1614,7 @@ def get_scene_objects(stage, settings, volume_meters_per_unit=1.0, cache_dir="ca
             consumed.add(density_path)
             if collision_path and not bool(_custom(prim, 'advectionRenderCollider', False)):
                 consumed.add(collision_path)
-            objects[path] = _ensure_color_grid(_run_advection(stage, prim, source, collider, settings, scale, preview), settings)
+            objects[path] = _ensure_color_grid(_run_advection(stage, prim, source, collider, settings, scale, preview, stamp_cache), settings)
             return objects[path]
         if name not in FIELD_OPERATIONS:
             raise ValueError(f'{path}: unknown field operation {name!r}')

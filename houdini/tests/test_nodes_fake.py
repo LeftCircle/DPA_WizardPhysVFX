@@ -136,6 +136,7 @@ class Network:
 
 def make_hou():
     hou = types.ModuleType('hou')
+    hou.frame = lambda: 1.0
     hou.lopNodeTypeCategory = lambda: 'lop'
     hou.selectedNodes = lambda: []
     hou.OperationFailed = type('OperationFailed', (Exception,), {})
@@ -253,6 +254,11 @@ class NodeConstructionTests(unittest.TestCase):
             self.assertIs(_frame_snapshot(stage, 7), layer)
         self.assertEqual(position.baked, 17)
         self.assertFalse(shadow.baked)
+        del shadow.baked
+        with patch.dict(sys.modules, {'pxr': pxr}):
+            self.assertIs(_frame_snapshot(stage, 9, disable_shadow_cache=False), layer)
+        self.assertEqual(position.baked, 19)
+        self.assertFalse(hasattr(shadow, 'baked'))
 
     def test_frame_range_exports_distinct_snapshots_and_restores_time(self):
         hou = make_hou(); hou.isUIAvailable = lambda: False
@@ -448,9 +454,11 @@ class NodeConstructionTests(unittest.TestCase):
             node.values['pv_render_script'].set(str(script))
             node.values['pv_viewer_path'].set(str(viewer))
             node.stage = lambda: stage
-            with patch('subprocess.Popen') as popen, patch('physvfx_houdini.nodes._monitor_render_worker') as monitor:
+            with patch('subprocess.Popen') as popen, patch('physvfx_houdini.nodes._monitor_render_worker') as monitor, \
+                 patch('physvfx_houdini.nodes._frame_snapshot', side_effect=lambda s, f, **kw: s.Flatten()) as bake:
                 popen.return_value.poll.return_value = 0
                 render_and_view(node)
+                bake.assert_called_with(stage, 1.0, disable_shadow_cache=False)
                 args, kwargs = popen.call_args
                 monitor.assert_called_once_with(popen.return_value)
                 self.assertEqual((folder / 'output' / 'scene.usda').read_text(), '#usda 1.0')
@@ -557,7 +565,8 @@ class NodeConstructionTests(unittest.TestCase):
             def start(*args, **kwargs):
                 events.append('launch')
                 return types.SimpleNamespace()
-            with patch('os.killpg', side_effect=lambda *args: events.append('stop')), \
+            with patch('physvfx_houdini.nodes._frame_snapshot', side_effect=lambda s, f, **kw: s.Flatten()), \
+                 patch('os.killpg', side_effect=lambda *args: events.append('stop')), \
                  patch('subprocess.Popen', side_effect=start), \
                  patch('physvfx_houdini.nodes._monitor_render_worker'):
                 render_and_view(node)

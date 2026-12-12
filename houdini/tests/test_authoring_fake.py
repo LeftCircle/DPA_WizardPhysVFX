@@ -126,6 +126,20 @@ class AuthoringContractTests(unittest.TestCase):
             values['emission_rate'] = invalid
             with self.assertRaises(AuthoringError): author(self.stage, 'advection', values)
 
+    def test_advection_density_stamp_options(self):
+        author(self.stage, 'velocity', defaults('velocity'))
+        self.stage.DefinePrim('/World/Input', 'Mesh')
+        values = defaults('advection')
+        values.update(density_path='/World/Input', stamp_advected_density=True,
+                      override_advected_density_voxel=True, advected_density_voxel=0.12)
+        prim = author(self.stage, 'advection', values)
+        self.assertTrue(prim.attrs['pbvfx:advectionStampDensity'].Get())
+        self.assertEqual(prim.attrs['pbvfx:advectionDensityVoxel'].Get(), 0.12)
+        values['advected_density_voxel'] = 0
+        with self.assertRaises(AuthoringError): author(self.stage, 'advection', values)
+        values['override_advected_density_voxel'] = False
+        self.assertEqual(author(self.stage, 'advection', values).attrs['pbvfx:advectionDensityVoxel'].Get(), 0)
+
     def test_advection_authors_velocity_relationships_and_frame(self):
         velocity = defaults('velocity')
         author(self.stage, 'velocity', velocity)

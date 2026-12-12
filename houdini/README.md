@@ -73,6 +73,38 @@ Clear or rename a wisp's named stamp cache after changing the source, and rebuil
 any saved shadow-map cache after changing its density. Rebuild the Python
 extension after updating to provide `scale_density_values`.
 
+### Stamping advected density
+
+On PhysVFX Advection, enable **Stamp Density Each Substep** in **Density
+Source** to resample the evolving density into a grid after every substep,
+after adding any continuous emission. Nonuniform color is also stamped at the
+same resolution. By default the stamp voxel size follows the source density
+voxel size; enable **Override Advected Density Voxel Size** to choose another
+size in stage units. Existing nodes can be updated with **Refresh PhysVFX
+Parameters** after restarting Houdini.
+
+The stamp uses the simulation bounds and a zero-density background. It breaks
+the chain of density evaluations during rendering, at the cost of a grid stamp
+per substep; repeatedly resampling can blur fine details. Smaller voxels retain
+more detail but increase computation and memory. Varying color is currently
+sampled over the full simulation bounds and can be especially costly.
+
+With **Use Advection Cache** enabled, each stamped density and varying-color
+grid is saved alongside the advection map and velocity checkpoints. A later
+frame resumes from the latest matching density and velocity pair instead of
+restamping all previous substeps; a repeat render can load that frame directly.
+The console reports `Advection density cache hit` when a checkpoint is reused.
+These grids can consume substantial disk space under the Advection Cache
+Directory. Removing that directory forces them to be rebuilt.
+
+Density checkpoints have their own source fingerprint: source geometry,
+attributes, referenced assets, named source-stamp caches, emission settings,
+stamp voxel size, and preview quality participate. A change to those values
+rebuilds density while eligible velocity maps can still be reused. Each USD
+snapshot represents its current source values, not the history of an animated
+source. Therefore, changing the source across frames creates separate density
+checkpoints and does not provide a time-sampled emission simulation.
+
 ### Wisp spline
 
 1. Select the upstream Solaris node and click **PhysVFX Wisp Spline** on the
